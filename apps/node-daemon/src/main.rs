@@ -568,6 +568,32 @@ async fn run_file_command(
             })?;
             Ok(Some(serde_json::json!({"copied": true})))
         }
+        NodeCommandAction::FileArchive => {
+            let destination = command.file_destination.as_deref().ok_or(
+                elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                    "archive destination is missing",
+                ),
+            )?;
+            files.create_archive(path, destination).map_err(|_| {
+                elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
+                    "create server archive",
+                )
+            })?;
+            Ok(Some(serde_json::json!({"archived": true})))
+        }
+        NodeCommandAction::FileExtract => {
+            let destination = command.file_destination.as_deref().ok_or(
+                elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                    "extract destination is missing",
+                ),
+            )?;
+            files.extract_archive(path, destination).map_err(|_| {
+                elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
+                    "extract server archive",
+                )
+            })?;
+            Ok(Some(serde_json::json!({"extracted": true})))
+        }
         _ => Err(elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
             "not a file operation",
         )
@@ -604,7 +630,9 @@ async fn run_command(
         | NodeCommandAction::FileUpload
         | NodeCommandAction::FileRename
         | NodeCommandAction::FileMove
-        | NodeCommandAction::FileCopy => {
+        | NodeCommandAction::FileCopy
+        | NodeCommandAction::FileArchive
+        | NodeCommandAction::FileExtract => {
             Err(elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
                 "file commands use the file handler",
             )

@@ -161,6 +161,8 @@ enum NodeCommandAction {
     FileRename,
     FileMove,
     FileCopy,
+    FileArchive,
+    FileExtract,
     Start,
     Stop,
     Restart,
@@ -183,6 +185,8 @@ impl NodeCommandAction {
             Self::FileRename => "file_rename",
             Self::FileMove => "file_move",
             Self::FileCopy => "file_copy",
+            Self::FileArchive => "file_archive",
+            Self::FileExtract => "file_extract",
             Self::Start => "start",
             Self::Stop => "stop",
             Self::Restart => "restart",
@@ -486,6 +490,14 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/servers/:server_id/files/copy",
             post(queue_file_copy),
+        )
+        .route(
+            "/api/v1/servers/:server_id/files/archive",
+            post(queue_file_archive),
+        )
+        .route(
+            "/api/v1/servers/:server_id/files/extract",
+            post(queue_file_extract),
         )
         .route("/api/v1/servers/:server_id/power", post(power_server))
         .route("/api/v1/nodes/:node_id/heartbeat", post(receive_heartbeat))
@@ -797,6 +809,38 @@ async fn queue_file_copy(
         headers,
         request,
         NodeCommandAction::FileCopy,
+    )
+    .await
+}
+
+async fn queue_file_archive(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<FileTransferRequest>,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    queue_file_transfer(
+        state,
+        server_id,
+        headers,
+        request,
+        NodeCommandAction::FileArchive,
+    )
+    .await
+}
+
+async fn queue_file_extract(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<FileTransferRequest>,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    queue_file_transfer(
+        state,
+        server_id,
+        headers,
+        request,
+        NodeCommandAction::FileExtract,
     )
     .await
 }
@@ -1789,6 +1833,8 @@ async fn poll_node_command(
                     "file_rename" => NodeCommandAction::FileRename,
                     "file_move" => NodeCommandAction::FileMove,
                     "file_copy" => NodeCommandAction::FileCopy,
+                    "file_archive" => NodeCommandAction::FileArchive,
+                    "file_extract" => NodeCommandAction::FileExtract,
                     "start" => NodeCommandAction::Start,
                     "stop" => NodeCommandAction::Stop,
                     "restart" => NodeCommandAction::Restart,
@@ -1822,6 +1868,8 @@ async fn poll_node_command(
                         | "file_rename"
                         | "file_move"
                         | "file_copy"
+                        | "file_archive"
+                        | "file_extract"
                 ) {
                     payload
                         .as_ref()
@@ -1848,7 +1896,7 @@ async fn poll_node_command(
                 },
                 file_destination: if matches!(
                     action.as_str(),
-                    "file_rename" | "file_move" | "file_copy"
+                    "file_rename" | "file_move" | "file_copy" | "file_archive" | "file_extract"
                 ) {
                     payload
                         .as_ref()
@@ -2160,6 +2208,11 @@ mod tests {
     use tower::ServiceExt;
 
     async fn test_app() -> Router {
+        test_app_with_console_receiver().await.0
+    }
+
+    async fn test_app_with_console_receiver(
+    ) -> (Router, tokio::sync::broadcast::Receiver<ConsoleEvent>) {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -2169,12 +2222,16 @@ mod tests {
             .run(&pool)
             .await
             .expect("node migration should apply");
-        build_router(AppState {
-            pool,
-            bootstrap_token: Some("bootstrap-secret-012345678901234567890".to_owned()),
-            console_events: tokio::sync::broadcast::channel(256).0,
-            console_tickets: Arc::new(Mutex::new(HashMap::new())),
-        })
+        let (console_events, receiver) = tokio::sync::broadcast::channel(256);
+        (
+            build_router(AppState {
+                pool,
+                bootstrap_token: Some("bootstrap-secret-012345678901234567890".to_owned()),
+                console_events,
+                console_tickets: Arc::new(Mutex::new(HashMap::new())),
+            }),
+            receiver,
+        )
     }
 
     fn request(method: &str, uri: &str, token: Option<&str>, body: Option<&str>) -> Request<Body> {
@@ -2361,7 +2418,13 @@ mod tests {
 
     #[tokio::test]
     async fn server_creation_listing_and_lifecycle_are_authenticated() {
-        let app = test_app().await;
+        let (app, mut console_receiver) = test_app_with_console_receiver().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_address = listener.local_addr().unwrap();
+        let ws_app = app.clone();
+        let ws_server = tokio::spawn(async move {
+            axum::serve(listener, ws_app).await.unwrap();
+        });
         let bootstrap = "bootstrap-secret-012345678901234567890";
         let created = app
             .clone()
@@ -2616,18 +2679,42 @@ mod tests {
             .await
             .expect("router should respond");
         assert_eq!(ticket_response.status(), StatusCode::OK);
-        assert_eq!(
-            response_json(ticket_response).await["ticket"]
-                .as_str()
-                .unwrap()
-                .len(),
-            64
-        );
+        let ticket = response_json(ticket_response).await["ticket"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(ticket.len(), 64);
+        let (mut websocket, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{ws_address}{detail_uri}/console?ticket={ticket}"
+        ))
+        .await
+        .expect("one-use console ticket should open WebSocket");
         let log_ingest = app.clone().oneshot(request(
             "POST", &format!("/api/v1/nodes/{node_id}/servers/{server_id}/console"), Some(token),
             Some(r#"{"lines":[{"stream":"stdout","line":"server ready"},{"stream":"stderr","line":"warning"}]}"#),
         )).await.expect("router should respond");
         assert_eq!(log_ingest.status(), StatusCode::NO_CONTENT);
+        let forwarded = console_receiver
+            .try_recv()
+            .expect("stdout should be broadcast");
+        assert_eq!(forwarded.server_id.to_string(), server_id);
+        assert_eq!(forwarded.stream, "stdout");
+        assert_eq!(forwarded.line, "server ready");
+        let forwarded = console_receiver
+            .try_recv()
+            .expect("stderr should be broadcast");
+        assert_eq!(forwarded.stream, "stderr");
+        use futures_util::StreamExt;
+        let streamed = tokio::time::timeout(std::time::Duration::from_secs(2), websocket.next())
+            .await
+            .expect("console stream should deliver promptly")
+            .expect("WebSocket should remain connected")
+            .expect("frame should be valid");
+        let streamed: Value =
+            serde_json::from_str(&streamed.into_text().expect("console uses text frames")).unwrap();
+        assert_eq!(streamed["server_id"], server_id);
+        assert_eq!(streamed["stream"], "stdout");
+        assert_eq!(streamed["line"], "server ready");
         let input_response = app
             .clone()
             .oneshot(request(
@@ -2801,5 +2888,6 @@ mod tests {
             .await
             .expect("router should respond");
         assert_eq!(write_result.status(), StatusCode::NO_CONTENT);
+        ws_server.abort();
     }
 }

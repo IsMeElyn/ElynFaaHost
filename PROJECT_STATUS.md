@@ -1,6 +1,6 @@
 # Project status
 
-**Stage:** Phase 4 — files and monitoring in progress (0.4.0-dev)
+**Stage:** Phase 5 — security in progress (0.5.0-dev)
 
 ## Completed
 
@@ -46,17 +46,19 @@
 - Added matching bounded node metric history and range API; selecting a node displays CPU/memory history.
 - Added bounded binary upload/download (1 MiB), directory creation, and file/empty-directory deletion to the async node file-operation pipeline. Uploads use base64 transport and atomic node-side writes; downloads stay within the same size cap. The server Files UI now exposes create directory, upload, download, and delete actions. Migration `0013` extends queued command actions.
 - Added file/directory rename and move plus bounded regular-file copy, with source/destination validation on the node and UI actions. Migration `0014` extends queued command actions. Unit tests cover copy, rename, move, and traversal rejection.
-- Phase 4 remains in progress: archive/extract and end-to-end event-stream checks remain outstanding; create-file is available through upload or text save.
+- Added bounded TAR archive creation/extraction in the node command pipeline and Files UI. Archives and extracted payloads are capped at 1 MiB/500 entries; extraction rejects traversal paths and link entries. Migration `0015` extends queued command actions.
+- Added panel console forwarding assertions for authenticated node stdout/stderr log ingestion; existing one-use ticket and WebSocket route remain connected to the dashboard console.
+- Phase 4 is complete. Workspace tests, Clippy, Svelte checks, and production build passed. Docker-backed live metrics and console behavior still require a configured Engine for runtime validation.
 
 ## Known issues / blockers
 
 - Rustup is installed under `~/.cargo/bin`, which is not in this agent shell's `PATH`; commands work when that directory is prepended.
 - Installer currently performs diagnostics only; it does not install software or modify the host.
-- Server activity, per-container metrics, historical monitoring, and graphs remain empty preview content.
+- Recent event feed and richer per-server activity views are not implemented; monitoring graphs and bounded metric history are connected.
 - Archive/extract, server deletion/reinstall, and customer accounts/ownership are not implemented yet.
 - Docker Engine create/start/stop/restart/kill has not been exercised against a live Engine in this environment.
 - Docker Engine reconfiguration has not been exercised against a live Engine. If recreation fails after removing the old container, the persistent server directory remains, and the panel marks the server `error` for recovery.
 
 ## Next task
 
-Continue Phase 4 with bounded archive/extract operations and end-to-end console stream verification. Later backlog: deletion/reinstall and customer accounts/ownership. Verify metrics against a configured Docker Engine when available.
+Begin Phase 5 with panel user authentication, secure sessions, and backend-enforced RBAC. Later backlog: server deletion/reinstall, customer accounts/ownership, and remaining Phase 6 features. Verify Docker-backed metrics and console against a configured Engine when available.

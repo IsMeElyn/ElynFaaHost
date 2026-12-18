@@ -100,6 +100,8 @@ pub enum NodeCommandAction {
     FileRename,
     FileMove,
     FileCopy,
+    FileArchive,
+    FileExtract,
     Start,
     Stop,
     Restart,

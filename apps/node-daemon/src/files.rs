@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 const MAX_ENTRIES: usize = 500;
 const MAX_TEXT_BYTES: u64 = 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 500;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FileError {
@@ -201,6 +202,149 @@ impl ServerFiles {
     pub fn copy_file(&self, source: &str, destination: &str) -> Result<(), FileError> {
         let bytes = self.read_bytes(source)?;
         self.write_bytes(destination, &bytes)
+    }
+
+    pub fn create_archive(&self, source: &str, destination: &str) -> Result<(), FileError> {
+        let source_root = self.safe_relative(source)?;
+        if !fs::metadata(&source_root).map_err(map_io)?.is_dir() {
+            return Err(FileError::NotDirectory);
+        }
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut count = 0;
+        let mut total = 0_u64;
+        self.append_archive_directory(
+            &mut builder,
+            &source_root,
+            Path::new(""),
+            &mut count,
+            &mut total,
+        )?;
+        let bytes = builder.into_inner().map_err(map_io)?;
+        if bytes.len() as u64 > MAX_TEXT_BYTES {
+            return Err(FileError::TooLarge);
+        }
+        self.write_bytes(destination, &bytes)
+    }
+
+    fn append_archive_directory(
+        &self,
+        builder: &mut tar::Builder<Vec<u8>>,
+        source: &Path,
+        archive_path: &Path,
+        count: &mut usize,
+        total: &mut u64,
+    ) -> Result<(), FileError> {
+        for entry in fs::read_dir(source).map_err(map_io)? {
+            *count += 1;
+            if *count > MAX_ARCHIVE_ENTRIES {
+                return Err(FileError::TooManyEntries);
+            }
+            let entry = entry.map_err(map_io)?;
+            let file_type = entry.file_type().map_err(map_io)?;
+            if file_type.is_symlink() || (!file_type.is_file() && !file_type.is_dir()) {
+                return Err(FileError::NotRegularFile);
+            }
+            let relative = archive_path.join(entry.file_name());
+            if file_type.is_dir() {
+                self.append_archive_directory(builder, &entry.path(), &relative, count, total)?;
+            } else {
+                let canonical = fs::canonicalize(entry.path()).map_err(map_io)?;
+                if !canonical.starts_with(&self.root) {
+                    return Err(FileError::InvalidPath);
+                }
+                let file = File::open(canonical).map_err(map_io)?;
+                self.ensure_open_path_is_inside(&file)?;
+                let mut bytes = Vec::new();
+                file.take(MAX_TEXT_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(map_io)?;
+                if bytes.len() as u64 > MAX_TEXT_BYTES {
+                    return Err(FileError::TooLarge);
+                }
+                *total += bytes.len() as u64;
+                if *total > MAX_TEXT_BYTES {
+                    return Err(FileError::TooLarge);
+                }
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o600);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, &relative, bytes.as_slice())
+                    .map_err(map_io)?;
+            }
+        }
+        if builder.get_ref().len() as u64 > MAX_TEXT_BYTES {
+            return Err(FileError::TooLarge);
+        }
+        Ok(())
+    }
+
+    pub fn extract_archive(&self, archive: &str, destination: &str) -> Result<(), FileError> {
+        let bytes = self.read_bytes(archive)?;
+        let mut total = 0_u64;
+        let mut count = 0;
+        for item in tar::Archive::new(bytes.as_slice())
+            .entries()
+            .map_err(map_io)?
+        {
+            count += 1;
+            if count > MAX_ARCHIVE_ENTRIES {
+                return Err(FileError::TooManyEntries);
+            }
+            let item = item.map_err(map_io)?;
+            let entry_path = item.path().map_err(map_io)?.into_owned();
+            validate_relative(&entry_path)?;
+            let relative = Path::new(destination).join(&entry_path);
+            let relative = relative.to_str().ok_or(FileError::InvalidPath)?.to_owned();
+            if item.header().entry_type().is_dir() {
+                self.create_directories(&relative)?;
+            } else if item.header().entry_type().is_file() {
+                total += item.size();
+                if total > MAX_TEXT_BYTES {
+                    return Err(FileError::TooLarge);
+                }
+                let expected_size = item.size();
+                let mut contents = Vec::with_capacity(expected_size as usize);
+                item.take(MAX_TEXT_BYTES + 1)
+                    .read_to_end(&mut contents)
+                    .map_err(map_io)?;
+                if contents.len() as u64 != expected_size {
+                    return Err(FileError::Io);
+                }
+                self.create_directories(
+                    Path::new(&relative)
+                        .parent()
+                        .and_then(Path::to_str)
+                        .unwrap_or(""),
+                )?;
+                self.write_bytes(&relative, &contents)?;
+            } else {
+                return Err(FileError::InvalidPath);
+            }
+        }
+        Ok(())
+    }
+
+    fn create_directories(&self, relative: &str) -> Result<(), FileError> {
+        if relative.is_empty() {
+            return Ok(());
+        }
+        validate_relative(Path::new(relative))?;
+        let mut current = PathBuf::new();
+        for component in Path::new(relative).components() {
+            current.push(component.as_os_str());
+            let path = current.to_str().ok_or(FileError::InvalidPath)?;
+            match self.create_directory(path) {
+                Ok(()) => {}
+                Err(FileError::Io)
+                    if self
+                        .safe_relative(path)
+                        .is_ok_and(|existing| existing.is_dir()) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     fn open_parent(&self, relative: &str) -> Result<(File, std::ffi::OsString), FileError> {
@@ -399,5 +543,47 @@ mod tests {
             Err(FileError::InvalidPath)
         );
         assert!(temp.path().join(id.to_string()).join("source.bin").exists());
+    }
+
+    #[test]
+    fn archives_and_extracts_files_within_server_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let (id, files) = server_files(temp.path());
+        files.create_directory("source").unwrap();
+        files.create_directory("source/nested").unwrap();
+        files
+            .write_bytes("source/nested/data.bin", &[0, 10, 255])
+            .unwrap();
+        files.create_archive("source", "backup.tar").unwrap();
+        files.create_directory("restored").unwrap();
+        files.extract_archive("backup.tar", "restored").unwrap();
+        assert_eq!(
+            files.read_bytes("restored/nested/data.bin").unwrap(),
+            vec![0, 10, 255]
+        );
+        assert!(temp.path().join(id.to_string()).join("backup.tar").exists());
+    }
+
+    #[test]
+    fn archive_extraction_rejects_traversal_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let (id, files) = server_files(temp.path());
+        let mut header = tar::Header::new_gnu();
+        header.set_path("escape").unwrap();
+        header.set_size(4);
+        header.set_mode(0o600);
+        header.as_mut_bytes()[..9].copy_from_slice(b"../escape");
+        header.set_cksum();
+        let mut bytes = header.as_bytes().to_vec();
+        bytes.extend_from_slice(b"nope");
+        bytes.resize(512, 0);
+        bytes.resize(1536, 0);
+        files.write_bytes("bad.tar", &bytes).unwrap();
+        assert_eq!(
+            files.extract_archive("bad.tar", ""),
+            Err(FileError::InvalidPath)
+        );
+        assert!(!temp.path().join("escape").exists());
+        assert!(temp.path().join(id.to_string()).join("bad.tar").exists());
     }
 }
