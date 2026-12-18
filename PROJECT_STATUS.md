@@ -43,6 +43,7 @@
 - Added Linux node host CPU, memory, load average, and uptime sampling to authenticated heartbeats. The panel validates/stores the latest sample and exposes it on the node list; the Nodes UI displays CPU, RAM, and load.
 - Added Docker CPU, memory, and network counter samples for running containers every 30 seconds. The panel validates/stores the latest sample and exposes it on server list/detail; the server detail UI displays current CPU/RAM and RX/TX totals.
 - Added bounded metric history retention (20,160 samples/server, about seven days), six range options, and lightweight CPU/memory graphs on server detail.
+- Added matching bounded node metric history and range API; selecting a node displays CPU/memory history.
 - Phase 4 remains in progress: directory creation, upload/download, and binary editing are outstanding.
 
 ## Known issues / blockers

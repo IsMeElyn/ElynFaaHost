@@ -87,6 +87,15 @@ struct ServerMetricPoint {
     network_tx_bytes: u64,
 }
 #[derive(Serialize)]
+struct NodeMetricPoint {
+    sampled_at: String,
+    cpu_percent: f32,
+    memory_total_bytes: u64,
+    memory_used_bytes: u64,
+    load_average: [f32; 3],
+    uptime_seconds: u64,
+}
+#[derive(Serialize)]
 struct ConsoleServer {
     server_id: Uuid,
 }
@@ -426,6 +435,7 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/servers/:server_id/power", post(power_server))
         .route("/api/v1/nodes/:node_id/heartbeat", post(receive_heartbeat))
+        .route("/api/v1/nodes/:node_id/metrics", get(get_node_metrics))
         .route("/api/v1/nodes/:node_id/commands", get(poll_node_command))
         .route(
             "/api/v1/nodes/:node_id/servers/:server_id/metrics",
@@ -1033,6 +1043,57 @@ async fn get_server_metrics(
     Ok(Json(points))
 }
 
+async fn get_node_metrics(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<MetricsRangeQuery>,
+) -> Result<Json<Vec<NodeMetricPoint>>, ApiError> {
+    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    let node_id =
+        Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
+    let modifier = metrics_range_modifier(query.range.as_deref())?;
+    let rows = sqlx::query_as::<_, (String, f64, i64, i64, f64, f64, f64, i64)>(
+        "SELECT sampled_at, cpu_percent, memory_total_bytes, memory_used_bytes, load_1, load_5, load_15, uptime_seconds FROM node_metric_samples WHERE node_id = ? AND sampled_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?) ORDER BY sampled_at LIMIT 20160",
+    ).bind(node_id.to_string()).bind(modifier).fetch_all(&state.pool).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read node metrics"))?;
+    let points = rows
+        .into_iter()
+        .map(|row| {
+            Ok(NodeMetricPoint {
+                sampled_at: row.0,
+                cpu_percent: row.1 as f32,
+                memory_total_bytes: u64::try_from(row.2).map_err(|_| {
+                    ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid metric sample")
+                })?,
+                memory_used_bytes: u64::try_from(row.3).map_err(|_| {
+                    ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid metric sample")
+                })?,
+                load_average: [row.4 as f32, row.5 as f32, row.6 as f32],
+                uptime_seconds: u64::try_from(row.7).map_err(|_| {
+                    ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid metric sample")
+                })?,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(Json(points))
+}
+
+fn metrics_range_modifier(range: Option<&str>) -> Result<&'static str, ApiError> {
+    match range.unwrap_or("1h") {
+        "1m" => Ok("-1 minute"),
+        "5m" => Ok("-5 minutes"),
+        "1h" => Ok("-1 hour"),
+        "6h" => Ok("-6 hours"),
+        "24h" => Ok("-24 hours"),
+        "7d" => Ok("-7 days"),
+        _ => Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "unsupported metrics range",
+        )),
+    }
+}
+
 async fn create_server(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1431,13 +1492,19 @@ async fn receive_heartbeat(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid node metrics"))?;
+    let mut transaction = state.pool.begin().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not update node status",
+        )
+    })?;
     let result = sqlx::query(
         "UPDATE nodes SET status = 'online', last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), metrics_json = COALESCE(?, metrics_json) WHERE id = ? AND credential_hash = ? AND revoked_at IS NULL",
     )
     .bind(metrics)
     .bind(node_id.to_string())
     .bind(credential_hash.as_slice())
-    .execute(&state.pool)
+    .execute(&mut *transaction)
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not update node status"))?;
 
@@ -1447,6 +1514,21 @@ async fn receive_heartbeat(
             "invalid node credentials",
         ));
     }
+    if let Some(metrics) = request.metrics {
+        sqlx::query("INSERT INTO node_metric_samples (node_id, cpu_percent, memory_total_bytes, memory_used_bytes, load_1, load_5, load_15, uptime_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(node_id.to_string()).bind(f64::from(metrics.cpu_percent)).bind(metric_i64(metrics.memory_total_bytes)).bind(metric_i64(metrics.memory_used_bytes))
+            .bind(f64::from(metrics.load_average[0])).bind(f64::from(metrics.load_average[1])).bind(f64::from(metrics.load_average[2])).bind(metric_i64(metrics.uptime_seconds))
+            .execute(&mut *transaction).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not store node metric sample"))?;
+        sqlx::query("DELETE FROM node_metric_samples WHERE node_id = ? AND id NOT IN (SELECT id FROM node_metric_samples WHERE node_id = ? ORDER BY id DESC LIMIT 20160)")
+            .bind(node_id.to_string()).bind(node_id.to_string()).execute(&mut *transaction).await
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not retain node metric samples"))?;
+    }
+    transaction.commit().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not commit node heartbeat",
+        )
+    })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1982,6 +2064,20 @@ mod tests {
         assert_eq!(
             response_json(nodes).await[0]["metrics"]["memory_used_bytes"],
             4294967296_u64
+        );
+        let node_history = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                &format!("/api/v1/nodes/{node_id}/metrics?range=5m"),
+                Some(bootstrap),
+                None,
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(
+            response_json(node_history).await.as_array().unwrap().len(),
+            1
         );
 
         let revoked = app

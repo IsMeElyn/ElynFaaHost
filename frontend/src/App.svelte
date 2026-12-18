@@ -26,6 +26,7 @@
   type ConsoleEntry = { stream: 'stdout' | 'stderr'; line: string };
   type ServerFileEntry = { name: string; kind: string; size_bytes: number };
   type ServerMetricPoint = { sampled_at: string; cpu_percent: number; memory_bytes: number; network_rx_bytes: number; network_tx_bytes: number };
+  type NodeMetricPoint = { sampled_at: string; cpu_percent: number; memory_total_bytes: number; memory_used_bytes: number; load_average: number[]; uptime_seconds: number };
   type Page = 'overview' | 'servers' | 'nodes';
   const navItems: Array<{ id: Page; label: string; icon: string }> = [
     { id: 'overview', label: 'Overview', icon: '◫' },
@@ -60,6 +61,8 @@
   let filesBusy = false;
   let metricRange = '1h';
   let metricHistory: ServerMetricPoint[] = [];
+  let nodeMetricHistory: NodeMetricPoint[] = [];
+  let selectedNodeId = '';
   let consoleElement: HTMLDivElement;
   let showEditConfig = false;
   let configForm = { image: '', memory_mb: 1024, cpu_millis: 1000, process_limit: 256, startup_command: '', environment_json: '{}', ports_json: '[]' };
@@ -83,6 +86,8 @@
   $: selectedSummary = servers.find((server) => server.id === selectedServerId) ?? null;
   $: cpuPlot = sparkline(metricHistory.map((point) => point.cpu_percent));
   $: memoryPlot = sparkline(metricHistory.map((point) => point.memory_bytes));
+  $: nodeCpuPlot = sparkline(nodeMetricHistory.map((point) => point.cpu_percent));
+  $: nodeMemoryPlot = sparkline(nodeMetricHistory.map((point) => point.memory_used_bytes));
 
   function sparkline(values: number[]): string {
     if (values.length < 2) return '';
@@ -229,6 +234,15 @@
       metricHistory = await adminFetch<ServerMetricPoint[]>(`/api/v1/servers/${serverId}/metrics?range=${range}`);
     } catch (error) {
       adminError = error instanceof Error ? error.message : 'Gagal membaca histori metrik.';
+    }
+  }
+
+  async function loadNodeMetricHistory(nodeId: string, range = metricRange) {
+    selectedNodeId = nodeId;
+    try {
+      nodeMetricHistory = await adminFetch<NodeMetricPoint[]>(`/api/v1/nodes/${nodeId}/metrics?range=${range}`);
+    } catch (error) {
+      adminError = error instanceof Error ? error.message : 'Gagal membaca histori metrik node.';
     }
   }
 
@@ -474,7 +488,8 @@
         <div class="page-heading"><div><div class="eyebrow">INFRASTRUCTURE</div><h1>Nodes</h1><p class="subheading">Provision and check connected node daemons.</p></div><button class="primary-button" disabled={!connected} on:click={() => (showRegisterNode = true)}>＋ Register node</button></div>
         {#if !connected}<article class="panel empty-state"><strong>Connect with the bootstrap token</strong><p>Admin access is required to provision nodes.</p></article>
         {:else if nodes.length === 0}<article class="panel empty-state"><strong>No nodes registered</strong><p>Register a node and configure its one-time credential on the daemon.</p></article>
-        {:else}<section class="panel server-list">{#each nodes as node}<div class="server-row"><span><strong>{node.name}</strong><small>{node.node_id}{node.last_seen_at ? ` · seen ${node.last_seen_at}` : ''}{node.metrics ? ` · CPU ${node.metrics.cpu_percent.toFixed(0)}% · RAM ${Math.round(node.metrics.memory_used_bytes / 1048576)} / ${Math.round(node.metrics.memory_total_bytes / 1048576)} MB · load ${node.metrics.load_average[0].toFixed(2)}` : ''}</small></span><span class="status-pill" class:running={node.status === 'online'}>{node.status}</span></div>{/each}</section>{/if}
+        {:else}<section class="panel server-list">{#each nodes as node}<button class="server-row" class:selected={selectedNodeId === node.node_id} on:click={() => loadNodeMetricHistory(node.node_id)}><span><strong>{node.name}</strong><small>{node.node_id}{node.last_seen_at ? ` · seen ${node.last_seen_at}` : ''}{node.metrics ? ` · CPU ${node.metrics.cpu_percent.toFixed(0)}% · RAM ${Math.round(node.metrics.memory_used_bytes / 1048576)} / ${Math.round(node.metrics.memory_total_bytes / 1048576)} MB · load ${node.metrics.load_average[0].toFixed(2)}` : ''}</small></span><span class="status-pill" class:running={node.status === 'online'}>{node.status}</span></button>{/each}</section>{/if}
+        {#if selectedNodeId && activePage === 'nodes'}<article class="panel metric-history"><div><strong>Node resource history</strong><select aria-label="Node metrics range" bind:value={metricRange} on:change={() => loadNodeMetricHistory(selectedNodeId, metricRange)}><option value="1m">1 minute</option><option value="5m">5 minutes</option><option value="1h">1 hour</option><option value="6h">6 hours</option><option value="24h">24 hours</option><option value="7d">7 days</option></select></div>{#if nodeMetricHistory.length > 1}<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="Node CPU and memory history"><polyline points={nodeCpuPlot} /><polyline class="memory-line" points={nodeMemoryPlot} /></svg><small>{nodeMetricHistory.length} samples · {nodeMetricHistory[0].sampled_at} to {nodeMetricHistory[nodeMetricHistory.length - 1].sampled_at}</small>{:else}<small>Waiting for metric samples</small>{/if}</article>{/if}
         {#if newNodeCredential}<article class="panel credential-panel"><div><h3>Node token · shown once</h3><p>Set ELYNS_NODE_ID and ELYNS_NODE_TOKEN on the node daemon.</p></div><label>Node ID<input readonly value={newNodeCredential.node_id} /></label><label>Token<input readonly value={newNodeCredential.token} /></label><button class="quiet-button" on:click={() => (newNodeCredential = null)}>Dismiss</button></article>{/if}
       {/if}
       <footer>ELY N FAA HOST <span>·</span> PHASE 3 PREVIEW</footer>
