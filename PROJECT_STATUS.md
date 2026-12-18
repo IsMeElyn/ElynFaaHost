@@ -15,7 +15,7 @@
 - Rust format, check, tests (2 passed), and Clippy passed; frontend check and production build passed.
 - Live `GET /api/v1/health` returned `{"status":"ok","database":"ok"}`.
 - Lockfiles are present for reproducible Rust and frontend dependencies.
-- Changes from the initial foundation are committed locally and should be pushed after verification.
+- Phase 1 foundation and verification changes are committed and pushed to `origin/main`.
 
 ## Known issues / blockers
 
