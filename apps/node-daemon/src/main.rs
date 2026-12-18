@@ -24,12 +24,108 @@ struct Config {
 #[derive(Serialize)]
 struct HeartbeatRequest {
     protocol_version: u16,
+    metrics: Option<NodeMetrics>,
+}
+
+#[derive(Serialize)]
+struct NodeMetrics {
+    cpu_percent: f32,
+    memory_total_bytes: u64,
+    memory_used_bytes: u64,
+    load_average: [f32; 3],
+    uptime_seconds: u64,
+}
+
+#[derive(Default)]
+struct MetricsCollector {
+    previous_cpu: Option<(u64, u64)>,
+}
+
+impl MetricsCollector {
+    fn collect(&mut self) -> Result<NodeMetrics, Box<dyn std::error::Error + Send + Sync>> {
+        let stat = std::fs::read_to_string("/proc/stat")?;
+        let cpu = parse_cpu_totals(&stat)?;
+        let cpu_percent = self
+            .previous_cpu
+            .map_or(0.0, |previous| cpu_percent(previous, cpu));
+        self.previous_cpu = Some(cpu);
+        let meminfo = std::fs::read_to_string("/proc/meminfo")?;
+        let mut memory_total_bytes = 0;
+        let mut memory_available_bytes = 0;
+        for line in meminfo.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let bytes = value
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0)
+                .saturating_mul(1024);
+            match key {
+                "MemTotal" => memory_total_bytes = bytes,
+                "MemAvailable" => memory_available_bytes = bytes,
+                _ => {}
+            }
+        }
+        let loads = std::fs::read_to_string("/proc/loadavg")?;
+        let load_values = loads
+            .split_whitespace()
+            .take(3)
+            .map(str::parse::<f32>)
+            .collect::<Result<Vec<_>, _>>()?;
+        if load_values.len() != 3 {
+            return Err("invalid node load average".into());
+        }
+        let load_average = [load_values[0], load_values[1], load_values[2]];
+        let uptime_seconds = std::fs::read_to_string("/proc/uptime")?
+            .split_whitespace()
+            .next()
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(0.0) as u64;
+        if memory_total_bytes == 0 {
+            return Err("could not read node memory metrics".into());
+        }
+        Ok(NodeMetrics {
+            cpu_percent,
+            memory_total_bytes,
+            memory_used_bytes: memory_total_bytes.saturating_sub(memory_available_bytes),
+            load_average,
+            uptime_seconds,
+        })
+    }
+}
+
+fn parse_cpu_totals(stat: &str) -> Result<(u64, u64), Box<dyn std::error::Error + Send + Sync>> {
+    let line = stat.lines().next().ok_or("missing aggregate CPU stats")?;
+    let values = line
+        .split_whitespace()
+        .skip(1)
+        .map(str::parse::<u64>)
+        .collect::<Result<Vec<_>, _>>()?;
+    if values.len() < 4 {
+        return Err("invalid aggregate CPU stats".into());
+    }
+    let total = values.iter().copied().sum();
+    let idle = values[3].saturating_add(values.get(4).copied().unwrap_or(0));
+    Ok((total, idle))
+}
+
+fn cpu_percent(previous: (u64, u64), current: (u64, u64)) -> f32 {
+    let total = current.0.saturating_sub(previous.0);
+    let idle = current.1.saturating_sub(previous.1);
+    if total == 0 {
+        0.0
+    } else {
+        (100.0 * total.saturating_sub(idle) as f64 / total as f64) as f32
+    }
 }
 
 #[derive(Serialize)]
 struct CommandResultRequest<'a> {
     succeeded: bool,
     error: Option<&'a str>,
+    output: Option<&'a serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +232,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut console_interval = time::interval(Duration::from_secs(2));
     console_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let mut seen_console_lines: HashMap<Uuid, Vec<String>> = HashMap::new();
+    let mut metrics_collector = MetricsCollector::default();
     let mut interval = time::interval(config.interval);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
 
@@ -143,7 +240,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                if let Err(error) = send_heartbeat(&client, &endpoint, &config.token).await {
+                let metrics = metrics_collector.collect().ok();
+                if let Err(error) = send_heartbeat(&client, &endpoint, &config.token, metrics).await {
                     tracing::warn!(%error, "panel heartbeat failed");
                     continue;
                 }
@@ -251,11 +349,18 @@ async fn poll_and_run_command(
         return Ok(());
     };
 
-    let runtime = DockerRuntime::connect_from_env()?;
-    let result = run_command(&runtime, &command).await;
-    let (succeeded, error) = match result {
-        Ok(()) => (true, None),
-        Err(error) => (false, Some(error.to_string())),
+    let result = if matches!(
+        command.action,
+        NodeCommandAction::FileList | NodeCommandAction::FileRead | NodeCommandAction::FileWrite
+    ) {
+        run_file_command(&command).await
+    } else {
+        let runtime = DockerRuntime::connect_from_env()?;
+        run_command(&runtime, &command).await.map(|()| None)
+    };
+    let (succeeded, error, output) = match result {
+        Ok(output) => (true, None, output),
+        Err(error) => (false, Some(error.to_string()), None),
     };
     let result_endpoint = command_result_url(endpoint, command.command_id)?;
     let response = client
@@ -264,6 +369,7 @@ async fn poll_and_run_command(
         .json(&CommandResultRequest {
             succeeded,
             error: error.as_deref(),
+            output: output.as_ref(),
         })
         .send()
         .await?;
@@ -275,6 +381,47 @@ async fn poll_and_run_command(
         .into());
     }
     Ok(())
+}
+
+async fn run_file_command(
+    command: &NodeCommand,
+) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
+    let root = env::var_os("ELYNS_SERVER_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/var/lib/elynfaahost/servers"));
+    let files = elynfaahost_node_daemon::files::ServerFiles::new(&root, command.server_id)
+        .map_err(|_| elynfaahost_node_daemon::runtime::RuntimeError::DataDirectory)?;
+    let path = command.file_path.as_deref().ok_or(
+        elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+            "file operation path is missing",
+        ),
+    )?;
+    match command.action {
+        NodeCommandAction::FileList => Ok(Some(serde_json::to_value(files.list(path).map_err(
+            |_| {
+                elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed("list server files")
+            },
+        )?)?)),
+        NodeCommandAction::FileRead => {
+            Ok(Some(serde_json::json!({"content": files.read_text(path)
+            .map_err(|_| elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed("read server file"))?})))
+        }
+        NodeCommandAction::FileWrite => {
+            let content = command.file_content.as_deref().ok_or(
+                elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                    "file write content is missing",
+                ),
+            )?;
+            files.write_text(path, content).map_err(|_| {
+                elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed("write server file")
+            })?;
+            Ok(Some(serde_json::json!({"written": true})))
+        }
+        _ => Err(elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+            "not a file operation",
+        )
+        .into()),
+    }
 }
 
 fn command_result_url(endpoint: &Url, command_id: Uuid) -> Result<Url, &'static str> {
@@ -297,6 +444,14 @@ async fn run_command(
         runtime.inspect(command.server_id).await?
     };
     match command.action {
+        NodeCommandAction::FileList
+        | NodeCommandAction::FileRead
+        | NodeCommandAction::FileWrite => {
+            Err(elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                "file commands use the file handler",
+            )
+            .into())
+        }
         NodeCommandAction::Create => {
             let spec = command.spec.as_ref().ok_or(
                 elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
@@ -388,12 +543,14 @@ async fn send_heartbeat(
     client: &Client,
     endpoint: &Url,
     token: &str,
+    metrics: Option<NodeMetrics>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let response = client
         .post(endpoint.clone())
         .bearer_auth(token)
         .json(&HeartbeatRequest {
             protocol_version: 1,
+            metrics,
         })
         .send()
         .await?;
@@ -407,6 +564,13 @@ async fn send_heartbeat(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn cpu_metrics_use_busy_tick_delta() {
+        let previous = parse_cpu_totals("cpu 100 0 50 700 10 0 0 0\n").unwrap();
+        let current = parse_cpu_totals("cpu 160 0 80 780 20 0 0 0\n").unwrap();
+        assert!((cpu_percent(previous, current) - 50.0).abs() < 0.01);
+    }
 
     struct MockRuntime {
         state: ContainerState,
@@ -526,6 +690,8 @@ mod tests {
             action: NodeCommandAction::Start,
             spec: None,
             input: None,
+            file_path: None,
+            file_content: None,
         };
         run_command(&running, &command)
             .await
@@ -545,6 +711,8 @@ mod tests {
             action: NodeCommandAction::Stop,
             spec: None,
             input: None,
+            file_path: None,
+            file_content: None,
         };
         run_command(&exited, &command)
             .await
@@ -574,6 +742,8 @@ mod tests {
                 ports: vec![],
             }),
             input: None,
+            file_path: None,
+            file_content: None,
         };
         run_command(&create_runtime, &create_command)
             .await

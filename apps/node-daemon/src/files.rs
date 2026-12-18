@@ -1,0 +1,308 @@
+use serde::Serialize;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
+};
+use uuid::Uuid;
+
+const MAX_ENTRIES: usize = 500;
+const MAX_TEXT_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileError {
+    InvalidPath,
+    NotFound,
+    NotDirectory,
+    NotRegularFile,
+    TooManyEntries,
+    TooLarge,
+    NotUtf8,
+    Io,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct FileEntry {
+    pub name: String,
+    pub kind: &'static str,
+    pub size_bytes: u64,
+}
+
+pub struct ServerFiles {
+    root: PathBuf,
+}
+
+impl ServerFiles {
+    pub fn new(server_root: &Path, server_id: Uuid) -> Result<Self, FileError> {
+        let root = server_root.join(server_id.to_string());
+        let canonical_root = fs::canonicalize(root).map_err(map_io)?;
+        if !canonical_root.is_dir() {
+            return Err(FileError::NotDirectory);
+        }
+        Ok(Self {
+            root: canonical_root,
+        })
+    }
+
+    pub fn list(&self, relative: &str) -> Result<Vec<FileEntry>, FileError> {
+        let path = self.safe_relative(relative)?;
+        let directory = File::open(&path).map_err(map_io)?;
+        if !directory.metadata().map_err(map_io)?.is_dir() {
+            return Err(FileError::NotDirectory);
+        }
+        self.ensure_open_path_is_inside(&directory)?;
+        let fd_path = descriptor_path(&directory)?;
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(fd_path).map_err(map_io)? {
+            if entries.len() >= MAX_ENTRIES {
+                return Err(FileError::TooManyEntries);
+            }
+            let entry = entry.map_err(map_io)?;
+            let metadata = entry.file_type().map_err(map_io)?;
+            let kind = if metadata.is_symlink() {
+                "symlink"
+            } else if metadata.is_dir() {
+                "directory"
+            } else if metadata.is_file() {
+                "file"
+            } else {
+                "other"
+            };
+            let size_bytes = if metadata.is_symlink() {
+                0
+            } else {
+                entry
+                    .metadata()
+                    .map(|value| value.len())
+                    .unwrap_or_default()
+            };
+            entries.push(FileEntry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                kind,
+                size_bytes,
+            });
+        }
+        entries.sort_by(|left, right| {
+            (left.kind != "directory", left.name.to_lowercase())
+                .cmp(&(right.kind != "directory", right.name.to_lowercase()))
+        });
+        Ok(entries)
+    }
+
+    pub fn read_text(&self, relative: &str) -> Result<String, FileError> {
+        let path = self.safe_relative(relative)?;
+        let file = File::open(path).map_err(map_io)?;
+        let metadata = file.metadata().map_err(map_io)?;
+        if !metadata.is_file() {
+            return Err(FileError::NotRegularFile);
+        }
+        if metadata.len() > MAX_TEXT_BYTES {
+            return Err(FileError::TooLarge);
+        }
+        self.ensure_open_path_is_inside(&file)?;
+        let mut contents = String::with_capacity(metadata.len() as usize);
+        file.take(MAX_TEXT_BYTES + 1)
+            .read_to_string(&mut contents)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::InvalidData {
+                    FileError::NotUtf8
+                } else {
+                    FileError::Io
+                }
+            })?;
+        if contents.len() as u64 > MAX_TEXT_BYTES {
+            return Err(FileError::TooLarge);
+        }
+        Ok(contents)
+    }
+
+    pub fn write_text(&self, relative: &str, contents: &str) -> Result<(), FileError> {
+        if contents.len() as u64 > MAX_TEXT_BYTES {
+            return Err(FileError::TooLarge);
+        }
+        let relative_path = Path::new(relative);
+        validate_relative(relative_path)?;
+        let file_name = relative_path
+            .file_name()
+            .filter(|name| !name.is_empty())
+            .ok_or(FileError::InvalidPath)?;
+        let parent_relative = relative_path.parent().unwrap_or_else(|| Path::new(""));
+        let parent = fs::canonicalize(self.root.join(parent_relative)).map_err(map_io)?;
+        if !parent.starts_with(&self.root) {
+            return Err(FileError::InvalidPath);
+        }
+        let parent_dir = File::open(parent).map_err(map_io)?;
+        if !parent_dir.metadata().map_err(map_io)?.is_dir() {
+            return Err(FileError::NotDirectory);
+        }
+        self.ensure_open_path_is_inside(&parent_dir)?;
+        let base = descriptor_path(&parent_dir)?;
+        let target = base.join(file_name);
+        if let Ok(metadata) = fs::symlink_metadata(&target) {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(FileError::NotRegularFile);
+            }
+        }
+        let temporary = base.join(format!(".elynfaahost-write-{}.tmp", Uuid::new_v4()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(map_io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(map_io)?;
+        }
+        if file.write_all(contents.as_bytes()).is_err() || file.sync_all().is_err() {
+            let _ = fs::remove_file(&temporary);
+            return Err(FileError::Io);
+        }
+        drop(file);
+        if let Err(error) = fs::rename(&temporary, &target) {
+            let _ = fs::remove_file(&temporary);
+            return Err(map_io(error));
+        }
+        Ok(())
+    }
+
+    fn safe_relative(&self, relative: &str) -> Result<PathBuf, FileError> {
+        let relative_path = Path::new(relative);
+        validate_relative(relative_path)?;
+        let candidate = self.root.join(relative_path);
+        let canonical = fs::canonicalize(candidate).map_err(map_io)?;
+        if !canonical.starts_with(&self.root) {
+            return Err(FileError::InvalidPath);
+        }
+        Ok(canonical)
+    }
+
+    fn ensure_open_path_is_inside(&self, file: &File) -> Result<(), FileError> {
+        let opened_path = fs::canonicalize(descriptor_path(file)?).map_err(map_io)?;
+        if !opened_path.starts_with(&self.root) {
+            return Err(FileError::InvalidPath);
+        }
+        Ok(())
+    }
+}
+
+fn validate_relative(path: &Path) -> Result<(), FileError> {
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(FileError::InvalidPath);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn descriptor_path(file: &File) -> Result<PathBuf, FileError> {
+    use std::os::fd::AsRawFd;
+    Ok(PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd())))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn descriptor_path(_file: &File) -> Result<PathBuf, FileError> {
+    Err(FileError::Io)
+}
+
+fn map_io(error: std::io::Error) -> FileError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        FileError::NotFound
+    } else {
+        FileError::Io
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn server_files(root: &Path) -> (Uuid, ServerFiles) {
+        let id = Uuid::new_v4();
+        fs::create_dir_all(root.join(id.to_string())).unwrap();
+        (id, ServerFiles::new(root, id).unwrap())
+    }
+
+    #[test]
+    fn lists_directories_and_reads_bounded_text_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let (id, files) = server_files(temp.path());
+        fs::create_dir(temp.path().join(id.to_string()).join("config")).unwrap();
+        fs::write(
+            temp.path()
+                .join(id.to_string())
+                .join("config/server.properties"),
+            "motd=hello\n",
+        )
+        .unwrap();
+        let entries = files.list("").unwrap();
+        assert_eq!(entries[0].name, "config");
+        assert_eq!(
+            files.read_text("config/server.properties").unwrap(),
+            "motd=hello\n"
+        );
+    }
+
+    #[test]
+    fn rejects_parent_absolute_and_symlink_escape_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        let (id, files) = server_files(temp.path());
+        symlink(&outside, temp.path().join(id.to_string()).join("external")).unwrap();
+        assert_eq!(
+            files.read_text("../outside/secret.txt"),
+            Err(FileError::InvalidPath)
+        );
+        assert_eq!(
+            files.read_text(outside.join("secret.txt").to_str().unwrap()),
+            Err(FileError::InvalidPath)
+        );
+        assert_eq!(
+            files.read_text("external/secret.txt"),
+            Err(FileError::InvalidPath)
+        );
+        assert_eq!(files.list("external"), Err(FileError::InvalidPath));
+    }
+
+    #[test]
+    fn refuses_binary_and_oversized_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let (id, files) = server_files(temp.path());
+        let root = temp.path().join(id.to_string());
+        fs::write(root.join("binary"), [0xff, 0xfe]).unwrap();
+        assert_eq!(files.read_text("binary"), Err(FileError::NotUtf8));
+        let large = vec![b'x'; MAX_TEXT_BYTES as usize + 1];
+        fs::write(root.join("large"), large).unwrap();
+        assert_eq!(files.read_text("large"), Err(FileError::TooLarge));
+    }
+
+    #[test]
+    fn writes_text_atomically_without_following_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let id = Uuid::new_v4();
+        let root = temp.path().join(id.to_string());
+        fs::create_dir(&root).unwrap();
+        fs::write(outside.join("secret.txt"), "safe").unwrap();
+        symlink(&outside, root.join("external")).unwrap();
+        let files = ServerFiles::new(temp.path(), id).unwrap();
+        assert_eq!(files.write_text("new.txt", "contents"), Ok(()));
+        assert_eq!(files.read_text("new.txt").unwrap(), "contents");
+        assert_eq!(
+            files.write_text("external/secret.txt", "leak"),
+            Err(FileError::InvalidPath)
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "safe"
+        );
+    }
+}

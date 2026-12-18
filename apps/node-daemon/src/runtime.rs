@@ -81,6 +81,9 @@ pub enum NodeCommandAction {
     Create,
     Reconfigure,
     SendInput,
+    FileList,
+    FileRead,
+    FileWrite,
     Start,
     Stop,
     Restart,
@@ -94,6 +97,8 @@ pub struct NodeCommand {
     pub action: NodeCommandAction,
     pub spec: Option<ContainerSpec>,
     pub input: Option<String>,
+    pub file_path: Option<String>,
+    pub file_content: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

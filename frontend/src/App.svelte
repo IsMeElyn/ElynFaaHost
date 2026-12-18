@@ -2,7 +2,7 @@
   import { onMount, tick } from 'svelte';
 
   type HealthResponse = { status: 'ok' | 'degraded'; database: 'ok' | 'error' };
-  type NodeSummary = { node_id: string; name: string; status: string; last_seen_at: string | null };
+  type NodeSummary = { node_id: string; name: string; status: string; last_seen_at: string | null; metrics: { cpu_percent: number; memory_total_bytes: number; memory_used_bytes: number; load_average: number[]; uptime_seconds: number } | null };
   type ServerSummary = {
     id: string;
     node_id: string;
@@ -23,6 +23,7 @@
   type ServerConfig = Pick<ServerDetail, 'image' | 'memory_bytes' | 'cpu_millis' | 'process_limit' | 'startup_command' | 'environment' | 'ports'>;
   type NodeCredential = { node_id: string; name: string; token: string };
   type ConsoleEntry = { stream: 'stdout' | 'stderr'; line: string };
+  type ServerFileEntry = { name: string; kind: string; size_bytes: number };
   type Page = 'overview' | 'servers' | 'nodes';
   const navItems: Array<{ id: Page; label: string; icon: string }> = [
     { id: 'overview', label: 'Overview', icon: '◫' },
@@ -50,6 +51,11 @@
   let consolePaused = false;
   let consoleState = 'disconnected';
   let consoleCommand = '';
+  let filePath = '';
+  let fileEntries: ServerFileEntry[] = [];
+  let fileContent = '';
+  let openedFile = '';
+  let filesBusy = false;
   let consoleElement: HTMLDivElement;
   let showEditConfig = false;
   let configForm = { image: '', memory_mb: 1024, cpu_millis: 1000, process_limit: 256, startup_command: '', environment_json: '{}', ports_json: '[]' };
@@ -239,6 +245,63 @@
     }
   }
 
+  async function runFileOperation(operation: 'list' | 'read' | 'write', path: string, content?: string): Promise<unknown> {
+    if (!selectedServer) throw new Error('Pilih server terlebih dahulu.');
+    const response = await adminFetch<{ command_id: string }>(`/api/v1/servers/${selectedServer.id}/files/${operation}`, {
+      method: 'POST', body: JSON.stringify(operation === 'write' ? { path, content } : { path })
+    });
+    for (let attempt = 0; attempt < 140; attempt += 1) {
+      const status = await adminFetch<{ status: string; error: string | null; result: unknown }>(`/api/v1/nodes/${selectedServer.node_id}/commands/${response.command_id}`);
+      if (status.status === 'succeeded') return status.result;
+      if (status.status === 'failed') throw new Error(status.error ?? 'Operasi file gagal di node.');
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    throw new Error('Node belum menyelesaikan operasi file. Coba refresh sebentar lagi.');
+  }
+
+  async function listServerFiles(path = filePath) {
+    filesBusy = true;
+    adminError = '';
+    try {
+      const result = await runFileOperation('list', path) as ServerFileEntry[];
+      fileEntries = result;
+      filePath = path;
+      openedFile = '';
+      fileContent = '';
+    } catch (error) {
+      adminError = error instanceof Error ? error.message : 'Tidak dapat membaca direktori server.';
+    } finally { filesBusy = false; }
+  }
+
+  async function openServerFile(entry: ServerFileEntry) {
+    if (entry.kind === 'directory') {
+      await listServerFiles(filePath ? `${filePath}/${entry.name}` : entry.name);
+      return;
+    }
+    if (entry.kind !== 'file') return;
+    filesBusy = true;
+    adminError = '';
+    try {
+      const result = await runFileOperation('read', filePath ? `${filePath}/${entry.name}` : entry.name) as { content: string };
+      openedFile = filePath ? `${filePath}/${entry.name}` : entry.name;
+      fileContent = result.content;
+    } catch (error) {
+      adminError = error instanceof Error ? error.message : 'Tidak dapat membuka file.';
+    } finally { filesBusy = false; }
+  }
+
+  async function saveServerFile() {
+    if (!openedFile) return;
+    filesBusy = true;
+    adminError = '';
+    try {
+      await runFileOperation('write', openedFile, fileContent);
+      adminNotice = `File ${openedFile} berhasil disimpan.`;
+    } catch (error) {
+      adminError = error instanceof Error ? error.message : 'Tidak dapat menyimpan file.';
+    } finally { filesBusy = false; }
+  }
+
   async function powerServer(action: 'start' | 'stop' | 'restart' | 'kill') {
     if (!selectedServer) return;
     if (action === 'kill' && !window.confirm(`Kill container ${selectedServer.name}?`)) return;
@@ -369,6 +432,13 @@
                 <div class="console-output" bind:this={consoleElement} aria-live="off">{#each consoleEntries.filter((entry) => !consoleSearch || entry.line.toLowerCase().includes(consoleSearch.toLowerCase())) as entry}<div class:stderr={entry.stream === 'stderr'}><span>{entry.stream}</span>{entry.line}</div>{/each}{#if consoleEntries.length === 0}<p class="console-empty">Menunggu output dari node…</p>{/if}</div>
                 <form class="console-input" on:submit={sendConsoleCommand}><span>$</span><input bind:value={consoleCommand} disabled={selectedServer.status !== 'running'} maxlength="1024" placeholder="Send a command to the server console" aria-label="Console command" /><button class="primary-button" disabled={selectedServer.status !== 'running' || !consoleCommand.trim()}>Send</button></form>
               </article>
+              <article class="panel file-panel">
+                <div class="panel-heading"><div><h3>Files</h3><p>Server data directory · text files up to 1 MiB</p></div><div class="file-toolbar"><input aria-label="Directory path" placeholder="/" bind:value={filePath} /><button class="quiet-button bordered" disabled={filesBusy} on:click={() => listServerFiles()}>Load</button><button class="quiet-button bordered" disabled={filesBusy || !filePath} on:click={() => listServerFiles(filePath.split('/').slice(0, -1).join('/'))}>Up</button></div></div>
+                <div class="file-browser">
+                  <div class="file-entries">{#if fileEntries.length === 0}<p class="console-empty">Load a directory to browse server files.</p>{/if}{#each fileEntries as entry}<button class="file-entry" class:disabled-entry={entry.kind !== 'file' && entry.kind !== 'directory'} disabled={filesBusy || (entry.kind !== 'file' && entry.kind !== 'directory')} on:click={() => openServerFile(entry)}><span>{entry.kind === 'directory' ? '▸' : entry.kind === 'file' ? '·' : '×'} {entry.name}</span><small>{entry.kind === 'file' ? `${entry.size_bytes} bytes` : entry.kind}</small></button>{/each}</div>
+                  {#if openedFile}<div class="file-editor"><div class="file-editor-heading"><code>{openedFile}</code><button class="primary-button" disabled={filesBusy} on:click={saveServerFile}>{filesBusy ? 'Working…' : 'Save'}</button></div><textarea aria-label="File contents" bind:value={fileContent} rows="14" spellcheck="false"></textarea></div>{/if}
+                </div>
+              </article>
             {/if}
           </section>
         {/if}
@@ -376,7 +446,7 @@
         <div class="page-heading"><div><div class="eyebrow">INFRASTRUCTURE</div><h1>Nodes</h1><p class="subheading">Provision and check connected node daemons.</p></div><button class="primary-button" disabled={!connected} on:click={() => (showRegisterNode = true)}>＋ Register node</button></div>
         {#if !connected}<article class="panel empty-state"><strong>Connect with the bootstrap token</strong><p>Admin access is required to provision nodes.</p></article>
         {:else if nodes.length === 0}<article class="panel empty-state"><strong>No nodes registered</strong><p>Register a node and configure its one-time credential on the daemon.</p></article>
-        {:else}<section class="panel server-list">{#each nodes as node}<div class="server-row"><span><strong>{node.name}</strong><small>{node.node_id}{node.last_seen_at ? ` · seen ${node.last_seen_at}` : ''}</small></span><span class="status-pill" class:running={node.status === 'online'}>{node.status}</span></div>{/each}</section>{/if}
+        {:else}<section class="panel server-list">{#each nodes as node}<div class="server-row"><span><strong>{node.name}</strong><small>{node.node_id}{node.last_seen_at ? ` · seen ${node.last_seen_at}` : ''}{node.metrics ? ` · CPU ${node.metrics.cpu_percent.toFixed(0)}% · RAM ${Math.round(node.metrics.memory_used_bytes / 1048576)} / ${Math.round(node.metrics.memory_total_bytes / 1048576)} MB · load ${node.metrics.load_average[0].toFixed(2)}` : ''}</small></span><span class="status-pill" class:running={node.status === 'online'}>{node.status}</span></div>{/each}</section>{/if}
         {#if newNodeCredential}<article class="panel credential-panel"><div><h3>Node token · shown once</h3><p>Set ELYNS_NODE_ID and ELYNS_NODE_TOKEN on the node daemon.</p></div><label>Node ID<input readonly value={newNodeCredential.node_id} /></label><label>Token<input readonly value={newNodeCredential.token} /></label><button class="quiet-button" on:click={() => (newNodeCredential = null)}>Dismiss</button></article>{/if}
       {/if}
       <footer>ELY N FAA HOST <span>·</span> PHASE 3 PREVIEW</footer>

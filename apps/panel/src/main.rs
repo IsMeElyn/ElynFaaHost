@@ -58,6 +58,15 @@ struct ConsoleLogLine {
 struct ConsoleInputRequest {
     command: String,
 }
+#[derive(Deserialize)]
+struct FileRequest {
+    path: String,
+}
+#[derive(Deserialize)]
+struct FileWriteRequest {
+    path: String,
+    content: String,
+}
 #[derive(Serialize)]
 struct ConsoleServer {
     server_id: Uuid,
@@ -77,6 +86,17 @@ struct CreateNodeRequest {
 #[derive(Deserialize)]
 struct HeartbeatRequest {
     protocol_version: u16,
+    #[serde(default)]
+    metrics: Option<NodeMetrics>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct NodeMetrics {
+    cpu_percent: f32,
+    memory_total_bytes: u64,
+    memory_used_bytes: u64,
+    load_average: [f32; 3],
+    uptime_seconds: u64,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -85,6 +105,9 @@ enum NodeCommandAction {
     Create,
     Reconfigure,
     SendInput,
+    FileList,
+    FileRead,
+    FileWrite,
     Start,
     Stop,
     Restart,
@@ -97,6 +120,9 @@ impl NodeCommandAction {
             Self::Create => "create",
             Self::Reconfigure => "reconfigure",
             Self::SendInput => "send_input",
+            Self::FileList => "file_list",
+            Self::FileRead => "file_read",
+            Self::FileWrite => "file_write",
             Self::Start => "start",
             Self::Stop => "stop",
             Self::Restart => "restart",
@@ -146,6 +172,7 @@ struct CommandStatusResponse {
     error: Option<String>,
     created_at: String,
     completed_at: Option<String>,
+    result: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -155,12 +182,15 @@ struct NodeCommand {
     action: NodeCommandAction,
     spec: Option<CreateContainerSpec>,
     input: Option<String>,
+    file_path: Option<String>,
+    file_content: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct CommandResultRequest {
     succeeded: bool,
     error: Option<String>,
+    output: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -265,6 +295,7 @@ struct NodeSummary {
     status: String,
     created_at: String,
     last_seen_at: Option<String>,
+    metrics: Option<NodeMetrics>,
 }
 
 #[derive(Serialize)]
@@ -348,6 +379,18 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/servers/:server_id/console/input",
             post(send_console_input),
+        )
+        .route(
+            "/api/v1/servers/:server_id/files/list",
+            post(queue_file_list),
+        )
+        .route(
+            "/api/v1/servers/:server_id/files/read",
+            post(queue_file_read),
+        )
+        .route(
+            "/api/v1/servers/:server_id/files/write",
+            post(queue_file_write),
         )
         .route("/api/v1/servers/:server_id/power", post(power_server))
         .route("/api/v1/nodes/:node_id/heartbeat", post(receive_heartbeat))
@@ -472,6 +515,91 @@ async fn send_console_input(
     sqlx::query("INSERT INTO node_commands (id, node_id, server_id, action, payload) VALUES (?, ?, ?, 'send_input', ?)")
         .bind(command_id.to_string()).bind(row.0).bind(server_uuid.to_string()).bind(payload)
         .execute(&state.pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not queue console input"))?;
+    Ok((StatusCode::ACCEPTED, Json(CommandResponse { command_id })))
+}
+
+async fn queue_file_list(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<FileRequest>,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    queue_file_operation(
+        state,
+        server_id,
+        headers,
+        request,
+        None,
+        NodeCommandAction::FileList,
+    )
+    .await
+}
+
+async fn queue_file_read(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<FileRequest>,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    queue_file_operation(
+        state,
+        server_id,
+        headers,
+        request,
+        None,
+        NodeCommandAction::FileRead,
+    )
+    .await
+}
+
+async fn queue_file_write(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<FileWriteRequest>,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    queue_file_operation(
+        state,
+        server_id,
+        headers,
+        FileRequest { path: request.path },
+        Some(request.content),
+        NodeCommandAction::FileWrite,
+    )
+    .await
+}
+
+async fn queue_file_operation(
+    state: AppState,
+    server_id: String,
+    headers: HeaderMap,
+    request: FileRequest,
+    content: Option<String>,
+    action: NodeCommandAction,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    let server_uuid = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    if request.path.len() > 512
+        || request.path.contains('\0')
+        || content
+            .as_ref()
+            .is_some_and(|value| value.len() > 1024 * 1024 || value.contains('\0'))
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid server file path",
+        ));
+    }
+    let node_id = sqlx::query_scalar::<_, String>("SELECT servers.node_id FROM servers JOIN nodes ON nodes.id = servers.node_id WHERE servers.id = ? AND nodes.status = 'online' AND nodes.revoked_at IS NULL")
+        .bind(server_uuid.to_string()).fetch_optional(&state.pool).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read server"))?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "server or online node not found"))?;
+    let command_id = Uuid::new_v4();
+    let payload = serde_json::json!({"path": request.path, "content": content}).to_string();
+    sqlx::query("INSERT INTO node_commands (id, node_id, server_id, action, payload) VALUES (?, ?, ?, ?, ?)")
+        .bind(command_id.to_string()).bind(node_id).bind(server_uuid.to_string()).bind(action.as_str()).bind(payload)
+        .execute(&state.pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not queue file operation"))?;
     Ok((StatusCode::ACCEPTED, Json(CommandResponse { command_id })))
 }
 
@@ -622,8 +750,8 @@ async fn list_nodes(
     headers: HeaderMap,
 ) -> Result<Json<Vec<NodeSummary>>, ApiError> {
     authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
-    let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>)>(
-        "SELECT id, name, status, created_at, last_seen_at FROM nodes ORDER BY created_at",
+    let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<String>)>(
+        "SELECT id, name, status, created_at, last_seen_at, metrics_json FROM nodes ORDER BY created_at",
     )
     .fetch_all(&state.pool)
     .await
@@ -631,13 +759,14 @@ async fn list_nodes(
 
     let nodes = rows
         .into_iter()
-        .filter_map(|(id, name, status, created_at, last_seen_at)| {
+        .filter_map(|(id, name, status, created_at, last_seen_at, metrics)| {
             Uuid::parse_str(&id).ok().map(|node_id| NodeSummary {
                 node_id,
                 name,
                 status,
                 created_at,
                 last_seen_at,
+                metrics: metrics.and_then(|json| serde_json::from_str(&json).ok()),
             })
         })
         .collect();
@@ -1111,6 +1240,18 @@ async fn receive_heartbeat(
             "unsupported node protocol version",
         ));
     }
+    if request.metrics.as_ref().is_some_and(|metrics| {
+        !metrics.cpu_percent.is_finite()
+            || !(0.0..=100.0).contains(&metrics.cpu_percent)
+            || metrics.memory_total_bytes == 0
+            || metrics.memory_used_bytes > metrics.memory_total_bytes
+            || metrics
+                .load_average
+                .iter()
+                .any(|load| !load.is_finite() || *load < 0.0)
+    }) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid node metrics"));
+    }
     let node_id =
         Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
     let token = bearer_token(&headers).ok_or(ApiError(
@@ -1118,9 +1259,16 @@ async fn receive_heartbeat(
         "invalid node credentials",
     ))?;
     let credential_hash = token_hash(token);
+    let metrics = request
+        .metrics
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid node metrics"))?;
     let result = sqlx::query(
-        "UPDATE nodes SET status = 'online', last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND credential_hash = ? AND revoked_at IS NULL",
+        "UPDATE nodes SET status = 'online', last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), metrics_json = COALESCE(?, metrics_json) WHERE id = ? AND credential_hash = ? AND revoked_at IS NULL",
     )
+    .bind(metrics)
     .bind(node_id.to_string())
     .bind(credential_hash.as_slice())
     .execute(&state.pool)
@@ -1160,6 +1308,9 @@ async fn poll_node_command(
                     "create" => NodeCommandAction::Create,
                     "reconfigure" => NodeCommandAction::Reconfigure,
                     "send_input" => NodeCommandAction::SendInput,
+                    "file_list" => NodeCommandAction::FileList,
+                    "file_read" => NodeCommandAction::FileRead,
+                    "file_write" => NodeCommandAction::FileWrite,
                     "start" => NodeCommandAction::Start,
                     "stop" => NodeCommandAction::Stop,
                     "restart" => NodeCommandAction::Restart,
@@ -1178,6 +1329,22 @@ async fn poll_node_command(
                         .as_ref()
                         .and_then(|value| serde_json::from_str::<ConsoleInputRequest>(value).ok())
                         .map(|input| input.command)
+                } else {
+                    None
+                },
+                file_path: if matches!(action.as_str(), "file_list" | "file_read" | "file_write") {
+                    payload
+                        .as_ref()
+                        .and_then(|value| serde_json::from_str::<FileRequest>(value).ok())
+                        .map(|request| request.path)
+                } else {
+                    None
+                },
+                file_content: if action.as_str() == "file_write" {
+                    payload
+                        .as_ref()
+                        .and_then(|value| serde_json::from_str::<FileWriteRequest>(value).ok())
+                        .map(|request| request.content)
                 } else {
                     None
                 },
@@ -1207,6 +1374,21 @@ async fn report_node_command_result(
     } else {
         "failed"
     };
+    let output_json = request
+        .output
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid command output"))?;
+    if output_json
+        .as_ref()
+        .is_some_and(|output| output.len() > 1_100_000)
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "command output exceeds the limit",
+        ));
+    }
     let mut transaction = state.pool.begin().await.map_err(|_| {
         ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1223,10 +1405,11 @@ async fn report_node_command_result(
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read command"))?
     .ok_or(ApiError(StatusCode::CONFLICT, "command is not pending"))?;
     let result = sqlx::query(
-        "UPDATE node_commands SET status = ?, error = ?, payload = NULL, completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), claimed_at = NULL WHERE id = ? AND node_id = ? AND status = 'processing'",
+        "UPDATE node_commands SET status = ?, error = ?, result_json = ?, payload = NULL, completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), claimed_at = NULL WHERE id = ? AND node_id = ? AND status = 'processing'",
     )
     .bind(status)
     .bind(error.clone())
+    .bind(output_json)
     .bind(command_id.to_string())
     .bind(node_id.to_string())
     .execute(&mut *transaction)
@@ -1273,8 +1456,8 @@ async fn get_node_command_status(
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "command not found"))?;
     let command_id = Uuid::parse_str(&command_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "command not found"))?;
-    let row = sqlx::query_as::<_, (String, String, String, String, Option<String>, String, Option<String>)>(
-        "SELECT id, server_id, action, status, error, created_at, completed_at FROM node_commands WHERE id = ? AND node_id = ?",
+    let row = sqlx::query_as::<_, (String, String, String, String, Option<String>, String, Option<String>, Option<String>)>(
+        "SELECT id, server_id, action, status, error, created_at, completed_at, result_json FROM node_commands WHERE id = ? AND node_id = ?",
     )
     .bind(command_id.to_string())
     .bind(node_id.to_string())
@@ -1292,6 +1475,7 @@ async fn get_node_command_status(
         error: row.4,
         created_at: row.5,
         completed_at: row.6,
+        result: row.7.and_then(|json| serde_json::from_str(&json).ok()),
     }))
 }
 
@@ -1619,11 +1803,20 @@ mod tests {
                 "POST",
                 &heartbeat_uri,
                 Some(&new_token),
-                Some(r#"{"protocol_version":1}"#),
+                Some(r#"{"protocol_version":1,"metrics":{"cpu_percent":23.5,"memory_total_bytes":8589934592,"memory_used_bytes":4294967296,"load_average":[1.2,0.8,0.4],"uptime_seconds":3600}}"#),
             ))
             .await
             .expect("router should respond");
         assert_eq!(new_heartbeat.status(), StatusCode::NO_CONTENT);
+        let nodes = app
+            .clone()
+            .oneshot(request("GET", "/api/v1/nodes", Some(bootstrap), None))
+            .await
+            .expect("router should respond");
+        assert_eq!(
+            response_json(nodes).await[0]["metrics"]["memory_used_bytes"],
+            4294967296_u64
+        );
 
         let revoked = app
             .clone()
@@ -1946,5 +2139,112 @@ mod tests {
             .await
             .expect("router should respond");
         assert_eq!(input_result.status(), StatusCode::NO_CONTENT);
+        let file_list = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("{detail_uri}/files/list"),
+                Some(bootstrap),
+                Some(r#"{"path":""}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(file_list.status(), StatusCode::ACCEPTED);
+        let file_list_id = response_json(file_list).await["command_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let file_list_poll = app
+            .clone()
+            .oneshot(request("GET", &commands_uri, Some(token), None))
+            .await
+            .expect("router should respond");
+        let file_list_command = response_json(file_list_poll).await;
+        assert_eq!(file_list_command[0]["action"], "file_list");
+        assert_eq!(file_list_command[0]["file_path"], "");
+        let file_result = app.clone().oneshot(request(
+            "POST", &format!("{commands_uri}/{file_list_id}/result"), Some(token),
+            Some(r#"{"succeeded":true,"output":[{"name":"server.properties","kind":"file","size_bytes":42}]}"#),
+        )).await.expect("router should respond");
+        assert_eq!(file_result.status(), StatusCode::NO_CONTENT);
+        let file_status = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                &format!("{commands_uri}/{file_list_id}"),
+                Some(bootstrap),
+                None,
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(
+            response_json(file_status).await["result"][0]["name"],
+            "server.properties"
+        );
+        let file_read = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("{detail_uri}/files/read"),
+                Some(bootstrap),
+                Some(r#"{"path":"server.properties"}"#),
+            ))
+            .await
+            .expect("router should respond");
+        let file_read_id = response_json(file_read).await["command_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let read_poll = app
+            .clone()
+            .oneshot(request("GET", &commands_uri, Some(token), None))
+            .await
+            .expect("router should respond");
+        let read_command = response_json(read_poll).await;
+        assert_eq!(read_command[0]["action"], "file_read");
+        assert_eq!(read_command[0]["file_path"], "server.properties");
+        let read_result = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("{commands_uri}/{file_read_id}/result"),
+                Some(token),
+                Some(r#"{"succeeded":true,"output":{"content":"hello"}}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(read_result.status(), StatusCode::NO_CONTENT);
+        let file_write = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("{detail_uri}/files/write"),
+                Some(bootstrap),
+                Some(r#"{"path":"server.properties","content":"motd=updated"}"#),
+            ))
+            .await
+            .expect("router should respond");
+        let file_write_id = response_json(file_write).await["command_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let write_poll = app
+            .clone()
+            .oneshot(request("GET", &commands_uri, Some(token), None))
+            .await
+            .expect("router should respond");
+        let write_command = response_json(write_poll).await;
+        assert_eq!(write_command[0]["action"], "file_write");
+        assert_eq!(write_command[0]["file_content"], "motd=updated");
+        let write_result = app
+            .oneshot(request(
+                "POST",
+                &format!("{commands_uri}/{file_write_id}/result"),
+                Some(token),
+                Some(r#"{"succeeded":true,"output":{"written":true}}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(write_result.status(), StatusCode::NO_CONTENT);
     }
 }
