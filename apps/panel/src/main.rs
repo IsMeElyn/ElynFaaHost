@@ -74,6 +74,18 @@ struct ServerMetricsRequest {
     network_rx_bytes: u64,
     network_tx_bytes: u64,
 }
+#[derive(Deserialize)]
+struct MetricsRangeQuery {
+    range: Option<String>,
+}
+#[derive(Serialize)]
+struct ServerMetricPoint {
+    sampled_at: String,
+    cpu_percent: f32,
+    memory_bytes: u64,
+    network_rx_bytes: u64,
+    network_tx_bytes: u64,
+}
 #[derive(Serialize)]
 struct ConsoleServer {
     server_id: Uuid,
@@ -386,6 +398,10 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/servers/:server_id/config",
             post(update_server_config),
+        )
+        .route(
+            "/api/v1/servers/:server_id/metrics",
+            get(get_server_metrics),
         )
         .route(
             "/api/v1/servers/:server_id/console/ticket",
@@ -768,11 +784,17 @@ async fn receive_server_metrics(
         network_tx_bytes: metrics.network_tx_bytes,
     })
     .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid server metrics"))?;
+    let mut transaction = state.pool.begin().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not store server metrics",
+        )
+    })?;
     sqlx::query("UPDATE servers SET metrics_json = ? WHERE id = ? AND node_id = ?")
         .bind(json)
         .bind(server_id.to_string())
         .bind(node_id.to_string())
-        .execute(&state.pool)
+        .execute(&mut *transaction)
         .await
         .map_err(|_| {
             ApiError(
@@ -780,7 +802,24 @@ async fn receive_server_metrics(
                 "could not store server metrics",
             )
         })?;
+    sqlx::query("INSERT INTO server_metric_samples (server_id, cpu_percent, memory_bytes, network_rx_bytes, network_tx_bytes) VALUES (?, ?, ?, ?, ?)")
+        .bind(server_id.to_string()).bind(f64::from(metrics.cpu_percent)).bind(metric_i64(metrics.memory_bytes))
+        .bind(metric_i64(metrics.network_rx_bytes)).bind(metric_i64(metrics.network_tx_bytes)).execute(&mut *transaction).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not save metric sample"))?;
+    sqlx::query("DELETE FROM server_metric_samples WHERE server_id = ? AND id NOT IN (SELECT id FROM server_metric_samples WHERE server_id = ? ORDER BY id DESC LIMIT 20160)")
+        .bind(server_id.to_string()).bind(server_id.to_string()).execute(&mut *transaction).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not retain metric samples"))?;
+    transaction.commit().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not commit metric sample",
+        )
+    })?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn metric_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 async fn register_node(
@@ -944,6 +983,54 @@ async fn get_server(
         ports: serde_json::from_str(&ports)
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid server ports"))?,
     }))
+}
+
+async fn get_server_metrics(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<MetricsRangeQuery>,
+) -> Result<Json<Vec<ServerMetricPoint>>, ApiError> {
+    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    let server_id = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    let modifier = match query.range.as_deref().unwrap_or("1h") {
+        "1m" => "-1 minute",
+        "5m" => "-5 minutes",
+        "1h" => "-1 hour",
+        "6h" => "-6 hours",
+        "24h" => "-24 hours",
+        "7d" => "-7 days",
+        _ => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "unsupported metrics range",
+            ))
+        }
+    };
+    let rows = sqlx::query_as::<_, (String, f64, i64, i64, i64)>(
+        "SELECT sampled_at, cpu_percent, memory_bytes, network_rx_bytes, network_tx_bytes FROM server_metric_samples WHERE server_id = ? AND sampled_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?) ORDER BY sampled_at LIMIT 20160",
+    ).bind(server_id.to_string()).bind(modifier).fetch_all(&state.pool).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read server metrics"))?;
+    let points = rows
+        .into_iter()
+        .map(|row| {
+            Ok(ServerMetricPoint {
+                sampled_at: row.0,
+                cpu_percent: row.1 as f32,
+                memory_bytes: u64::try_from(row.2).map_err(|_| {
+                    ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid metric sample")
+                })?,
+                network_rx_bytes: u64::try_from(row.3).map_err(|_| {
+                    ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid metric sample")
+                })?,
+                network_tx_bytes: u64::try_from(row.4).map_err(|_| {
+                    ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid metric sample")
+                })?,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(Json(points))
 }
 
 async fn create_server(
@@ -2231,6 +2318,24 @@ mod tests {
         assert_eq!(
             response_json(server_metrics).await["metrics"]["cpu_percent"],
             12.5
+        );
+        let metric_history = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                &format!("/api/v1/servers/{server_id}/metrics?range=5m"),
+                Some(bootstrap),
+                None,
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(
+            response_json(metric_history)
+                .await
+                .as_array()
+                .unwrap()
+                .len(),
+            1
         );
         let file_list = app
             .clone()

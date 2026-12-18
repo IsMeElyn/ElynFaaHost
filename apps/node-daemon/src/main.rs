@@ -241,7 +241,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     console_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let mut seen_console_lines: HashMap<Uuid, Vec<String>> = HashMap::new();
     let mut metrics_collector = MetricsCollector::default();
-    let mut server_metrics_interval = time::interval(Duration::from_secs(10));
+    let mut server_metrics_interval = time::interval(Duration::from_secs(30));
     server_metrics_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let mut interval = time::interval(config.interval);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);

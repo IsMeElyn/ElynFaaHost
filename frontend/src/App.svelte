@@ -25,6 +25,7 @@
   type NodeCredential = { node_id: string; name: string; token: string };
   type ConsoleEntry = { stream: 'stdout' | 'stderr'; line: string };
   type ServerFileEntry = { name: string; kind: string; size_bytes: number };
+  type ServerMetricPoint = { sampled_at: string; cpu_percent: number; memory_bytes: number; network_rx_bytes: number; network_tx_bytes: number };
   type Page = 'overview' | 'servers' | 'nodes';
   const navItems: Array<{ id: Page; label: string; icon: string }> = [
     { id: 'overview', label: 'Overview', icon: '◫' },
@@ -57,6 +58,8 @@
   let fileContent = '';
   let openedFile = '';
   let filesBusy = false;
+  let metricRange = '1h';
+  let metricHistory: ServerMetricPoint[] = [];
   let consoleElement: HTMLDivElement;
   let showEditConfig = false;
   let configForm = { image: '', memory_mb: 1024, cpu_millis: 1000, process_limit: 256, startup_command: '', environment_json: '{}', ports_json: '[]' };
@@ -78,6 +81,16 @@
   };
 
   $: selectedSummary = servers.find((server) => server.id === selectedServerId) ?? null;
+  $: cpuPlot = sparkline(metricHistory.map((point) => point.cpu_percent));
+  $: memoryPlot = sparkline(metricHistory.map((point) => point.memory_bytes));
+
+  function sparkline(values: number[]): string {
+    if (values.length < 2) return '';
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    const span = max - min || 1;
+    return values.map((value, index) => `${(index * 100) / (values.length - 1)},${90 - ((value - min) / span) * 80}`).join(' ');
+  }
 
   async function adminFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     const response = await fetch(path, {
@@ -199,10 +212,23 @@
     selectedServerId = server.id;
     try {
       selectedServer = await adminFetch<ServerDetail>(`/api/v1/servers/${server.id}`);
+      filePath = '';
+      fileEntries = [];
+      openedFile = '';
+      fileContent = '';
       activePage = 'servers';
+      await loadMetricHistory(server.id);
       await connectConsole(server.id);
     } catch (error) {
       adminError = error instanceof Error ? error.message : 'Gagal membuka server.';
+    }
+  }
+
+  async function loadMetricHistory(serverId: string, range = metricRange) {
+    try {
+      metricHistory = await adminFetch<ServerMetricPoint[]>(`/api/v1/servers/${serverId}/metrics?range=${range}`);
+    } catch (error) {
+      adminError = error instanceof Error ? error.message : 'Gagal membaca histori metrik.';
     }
   }
 
@@ -425,6 +451,7 @@
               <article class="panel server-detail">
                 <div class="panel-heading"><div><h3>{selectedServer.name}</h3><p>{selectedServer.id}</p></div><span class="status-pill" class:running={selectedServer.status === 'running'}>{selectedServer.status}</span></div>
                 <dl><dt>Node</dt><dd>{nodes.find((node) => node.node_id === selectedServer?.node_id)?.name ?? selectedServer.node_id}</dd><dt>Image</dt><dd>{selectedServer.image}</dd><dt>Memory limit</dt><dd>{Math.round(selectedServer.memory_bytes / 1024 / 1024)} MB</dd><dt>CPU limit</dt><dd>{selectedServer.cpu_millis} millicores</dd><dt>Process limit</dt><dd>{selectedServer.process_limit}</dd><dt>Live CPU</dt><dd>{selectedServer.metrics ? `${selectedServer.metrics.cpu_percent.toFixed(1)}%` : 'Waiting for sample'}</dd><dt>Live RAM</dt><dd>{selectedServer.metrics ? `${Math.round(selectedServer.metrics.memory_bytes / 1024 / 1024)} MB` : 'Waiting for sample'}</dd><dt>Network</dt><dd>{selectedServer.metrics ? `RX ${selectedServer.metrics.network_rx_bytes} B · TX ${selectedServer.metrics.network_tx_bytes} B` : 'Waiting for sample'}</dd><dt>Startup</dt><dd>{selectedServer.startup_command ?? 'Image default'}</dd><dt>Ports</dt><dd>{selectedServer.ports.map((port) => `${port.host_port} → ${port.container_port}/${port.protocol}`).join(', ') || 'None'}</dd></dl>
+                <div class="metric-history"><div><strong>Resource history</strong><select aria-label="Metrics time range" bind:value={metricRange} on:change={() => loadMetricHistory(selectedServer?.id ?? '')}><option value="1m">1 minute</option><option value="5m">5 minutes</option><option value="1h">1 hour</option><option value="6h">6 hours</option><option value="24h">24 hours</option><option value="7d">7 days</option></select></div>{#if metricHistory.length > 1}<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="CPU and memory history"><polyline points={cpuPlot} /><polyline class="memory-line" points={memoryPlot} /></svg><small>CPU · {metricHistory.length} samples · {metricHistory[0].sampled_at} to {metricHistory[metricHistory.length - 1].sampled_at}</small>{:else}<small>Waiting for metric samples</small>{/if}</div>
                 {#if selectedServer.last_error}<div class="notice error">{selectedServer.last_error}</div>{/if}
                 <div class="power-actions"><button class="quiet-button bordered" disabled={!['offline', 'error'].includes(selectedServer.status)} on:click={editServerConfig}>Edit config</button><button class="primary-button" disabled={selectedServer.status !== 'offline' && selectedServer.status !== 'error'} on:click={() => powerServer('start')}>Start</button><button class="quiet-button bordered" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('restart')}>Restart</button><button class="quiet-button bordered" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('stop')}>Stop</button><button class="danger-button" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('kill')}>Kill</button></div>
               </article>
