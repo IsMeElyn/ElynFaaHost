@@ -93,6 +93,10 @@ pub enum NodeCommandAction {
     FileList,
     FileRead,
     FileWrite,
+    FileMkdir,
+    FileDelete,
+    FileDownload,
+    FileUpload,
     Start,
     Stop,
     Restart,
@@ -108,6 +112,7 @@ pub struct NodeCommand {
     pub input: Option<String>,
     pub file_path: Option<String>,
     pub file_content: Option<String>,
+    pub file_content_base64: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

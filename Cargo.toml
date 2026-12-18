@@ -24,5 +24,6 @@ uuid = { version = "1", features = ["v4", "serde"] }
 tower = { version = "0.5", features = ["util"] }
 async-trait = "0.1"
 futures-util = "0.3"
+base64 = "0.22"
 bollard = { version = "0.22", default-features = false, features = ["pipe"] }
 tempfile = "3"

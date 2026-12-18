@@ -90,6 +90,11 @@ impl ServerFiles {
     }
 
     pub fn read_text(&self, relative: &str) -> Result<String, FileError> {
+        let bytes = self.read_bytes(relative)?;
+        String::from_utf8(bytes).map_err(|_| FileError::NotUtf8)
+    }
+
+    pub fn read_bytes(&self, relative: &str) -> Result<Vec<u8>, FileError> {
         let path = self.safe_relative(relative)?;
         let file = File::open(path).map_err(map_io)?;
         let metadata = file.metadata().map_err(map_io)?;
@@ -100,16 +105,10 @@ impl ServerFiles {
             return Err(FileError::TooLarge);
         }
         self.ensure_open_path_is_inside(&file)?;
-        let mut contents = String::with_capacity(metadata.len() as usize);
+        let mut contents = Vec::with_capacity(metadata.len() as usize);
         file.take(MAX_TEXT_BYTES + 1)
-            .read_to_string(&mut contents)
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::InvalidData {
-                    FileError::NotUtf8
-                } else {
-                    FileError::Io
-                }
-            })?;
+            .read_to_end(&mut contents)
+            .map_err(map_io)?;
         if contents.len() as u64 > MAX_TEXT_BYTES {
             return Err(FileError::TooLarge);
         }
@@ -117,25 +116,17 @@ impl ServerFiles {
     }
 
     pub fn write_text(&self, relative: &str, contents: &str) -> Result<(), FileError> {
+        if contents.contains('\0') {
+            return Err(FileError::NotUtf8);
+        }
+        self.write_bytes(relative, contents.as_bytes())
+    }
+
+    pub fn write_bytes(&self, relative: &str, contents: &[u8]) -> Result<(), FileError> {
         if contents.len() as u64 > MAX_TEXT_BYTES {
             return Err(FileError::TooLarge);
         }
-        let relative_path = Path::new(relative);
-        validate_relative(relative_path)?;
-        let file_name = relative_path
-            .file_name()
-            .filter(|name| !name.is_empty())
-            .ok_or(FileError::InvalidPath)?;
-        let parent_relative = relative_path.parent().unwrap_or_else(|| Path::new(""));
-        let parent = fs::canonicalize(self.root.join(parent_relative)).map_err(map_io)?;
-        if !parent.starts_with(&self.root) {
-            return Err(FileError::InvalidPath);
-        }
-        let parent_dir = File::open(parent).map_err(map_io)?;
-        if !parent_dir.metadata().map_err(map_io)?.is_dir() {
-            return Err(FileError::NotDirectory);
-        }
-        self.ensure_open_path_is_inside(&parent_dir)?;
+        let (parent_dir, file_name) = self.open_parent(relative)?;
         let base = descriptor_path(&parent_dir)?;
         let target = base.join(file_name);
         if let Ok(metadata) = fs::symlink_metadata(&target) {
@@ -155,7 +146,7 @@ impl ServerFiles {
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(map_io)?;
         }
-        if file.write_all(contents.as_bytes()).is_err() || file.sync_all().is_err() {
+        if file.write_all(contents).is_err() || file.sync_all().is_err() {
             let _ = fs::remove_file(&temporary);
             return Err(FileError::Io);
         }
@@ -165,6 +156,51 @@ impl ServerFiles {
             return Err(map_io(error));
         }
         Ok(())
+    }
+
+    pub fn create_directory(&self, relative: &str) -> Result<(), FileError> {
+        let (parent, name) = self.open_parent(relative)?;
+        let target = descriptor_path(&parent)?.join(name);
+        fs::create_dir(&target).map_err(map_io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(target, fs::Permissions::from_mode(0o700)).map_err(map_io)?;
+        }
+        Ok(())
+    }
+
+    pub fn delete(&self, relative: &str) -> Result<(), FileError> {
+        let (parent, name) = self.open_parent(relative)?;
+        let target = descriptor_path(&parent)?.join(name);
+        let metadata = fs::symlink_metadata(&target).map_err(map_io)?;
+        if metadata.file_type().is_symlink() || metadata.is_file() {
+            fs::remove_file(target).map_err(map_io)
+        } else if metadata.is_dir() {
+            fs::remove_dir(target).map_err(map_io)
+        } else {
+            Err(FileError::NotRegularFile)
+        }
+    }
+
+    fn open_parent(&self, relative: &str) -> Result<(File, std::ffi::OsString), FileError> {
+        let relative_path = Path::new(relative);
+        validate_relative(relative_path)?;
+        let name = relative_path
+            .file_name()
+            .ok_or(FileError::InvalidPath)?
+            .to_os_string();
+        let parent_relative = relative_path.parent().unwrap_or_else(|| Path::new(""));
+        let canonical_parent = fs::canonicalize(self.root.join(parent_relative)).map_err(map_io)?;
+        if !canonical_parent.starts_with(&self.root) {
+            return Err(FileError::InvalidPath);
+        }
+        let parent = File::open(canonical_parent).map_err(map_io)?;
+        if !parent.metadata().map_err(map_io)?.is_dir() {
+            return Err(FileError::NotDirectory);
+        }
+        self.ensure_open_path_is_inside(&parent)?;
+        Ok((parent, name))
     }
 
     fn safe_relative(&self, relative: &str) -> Result<PathBuf, FileError> {
@@ -304,5 +340,21 @@ mod tests {
             fs::read_to_string(outside.join("secret.txt")).unwrap(),
             "safe"
         );
+    }
+
+    #[test]
+    fn creates_and_deletes_files_and_directories_without_traversal() {
+        let temp = tempfile::tempdir().unwrap();
+        let (id, files) = server_files(temp.path());
+        files.create_directory("new-dir").unwrap();
+        files.write_bytes("new-dir/data.bin", &[0, 255, 1]).unwrap();
+        assert_eq!(
+            files.read_bytes("new-dir/data.bin").unwrap(),
+            vec![0, 255, 1]
+        );
+        assert_eq!(files.delete("../escape"), Err(FileError::InvalidPath));
+        files.delete("new-dir/data.bin").unwrap();
+        files.delete("new-dir").unwrap();
+        assert!(!temp.path().join(id.to_string()).join("new-dir").exists());
     }
 }

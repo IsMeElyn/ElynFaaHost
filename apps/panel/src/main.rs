@@ -68,6 +68,11 @@ struct FileWriteRequest {
     content: String,
 }
 #[derive(Deserialize)]
+struct FileUploadRequest {
+    path: String,
+    content_base64: String,
+}
+#[derive(Deserialize)]
 struct ServerMetricsRequest {
     cpu_percent: f32,
     memory_bytes: u64,
@@ -144,6 +149,10 @@ enum NodeCommandAction {
     FileList,
     FileRead,
     FileWrite,
+    FileMkdir,
+    FileDelete,
+    FileDownload,
+    FileUpload,
     Start,
     Stop,
     Restart,
@@ -159,6 +168,10 @@ impl NodeCommandAction {
             Self::FileList => "file_list",
             Self::FileRead => "file_read",
             Self::FileWrite => "file_write",
+            Self::FileMkdir => "file_mkdir",
+            Self::FileDelete => "file_delete",
+            Self::FileDownload => "file_download",
+            Self::FileUpload => "file_upload",
             Self::Start => "start",
             Self::Stop => "stop",
             Self::Restart => "restart",
@@ -220,6 +233,7 @@ struct NodeCommand {
     input: Option<String>,
     file_path: Option<String>,
     file_content: Option<String>,
+    file_content_base64: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -433,6 +447,22 @@ fn build_router(state: AppState) -> Router {
             "/api/v1/servers/:server_id/files/write",
             post(queue_file_write),
         )
+        .route(
+            "/api/v1/servers/:server_id/files/mkdir",
+            post(queue_file_mkdir),
+        )
+        .route(
+            "/api/v1/servers/:server_id/files/delete",
+            post(queue_file_delete),
+        )
+        .route(
+            "/api/v1/servers/:server_id/files/download",
+            post(queue_file_download),
+        )
+        .route(
+            "/api/v1/servers/:server_id/files/upload",
+            post(queue_file_upload),
+        )
         .route("/api/v1/servers/:server_id/power", post(power_server))
         .route("/api/v1/nodes/:node_id/heartbeat", post(receive_heartbeat))
         .route("/api/v1/nodes/:node_id/metrics", get(get_node_metrics))
@@ -576,6 +606,7 @@ async fn queue_file_list(
         headers,
         request,
         None,
+        None,
         NodeCommandAction::FileList,
     )
     .await
@@ -592,6 +623,7 @@ async fn queue_file_read(
         server_id,
         headers,
         request,
+        None,
         None,
         NodeCommandAction::FileRead,
     )
@@ -610,7 +642,80 @@ async fn queue_file_write(
         headers,
         FileRequest { path: request.path },
         Some(request.content),
+        None,
         NodeCommandAction::FileWrite,
+    )
+    .await
+}
+
+async fn queue_file_mkdir(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<FileRequest>,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    queue_file_operation(
+        state,
+        server_id,
+        headers,
+        request,
+        None,
+        None,
+        NodeCommandAction::FileMkdir,
+    )
+    .await
+}
+
+async fn queue_file_delete(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<FileRequest>,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    queue_file_operation(
+        state,
+        server_id,
+        headers,
+        request,
+        None,
+        None,
+        NodeCommandAction::FileDelete,
+    )
+    .await
+}
+
+async fn queue_file_download(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<FileRequest>,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    queue_file_operation(
+        state,
+        server_id,
+        headers,
+        request,
+        None,
+        None,
+        NodeCommandAction::FileDownload,
+    )
+    .await
+}
+
+async fn queue_file_upload(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<FileUploadRequest>,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    queue_file_operation(
+        state,
+        server_id,
+        headers,
+        FileRequest { path: request.path },
+        None,
+        Some(request.content_base64),
+        NodeCommandAction::FileUpload,
     )
     .await
 }
@@ -621,6 +726,7 @@ async fn queue_file_operation(
     headers: HeaderMap,
     request: FileRequest,
     content: Option<String>,
+    content_base64: Option<String>,
     action: NodeCommandAction,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
     authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
@@ -631,6 +737,9 @@ async fn queue_file_operation(
         || content
             .as_ref()
             .is_some_and(|value| value.len() > 1024 * 1024 || value.contains('\0'))
+        || content_base64
+            .as_ref()
+            .is_some_and(|value| value.len() > 1_400_000)
     {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -642,7 +751,7 @@ async fn queue_file_operation(
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read server"))?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "server or online node not found"))?;
     let command_id = Uuid::new_v4();
-    let payload = serde_json::json!({"path": request.path, "content": content}).to_string();
+    let payload = serde_json::json!({"path": request.path, "content": content, "content_base64": content_base64}).to_string();
     sqlx::query("INSERT INTO node_commands (id, node_id, server_id, action, payload) VALUES (?, ?, ?, ?, ?)")
         .bind(command_id.to_string()).bind(node_id).bind(server_uuid.to_string()).bind(action.as_str()).bind(payload)
         .execute(&state.pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not queue file operation"))?;
@@ -1559,6 +1668,10 @@ async fn poll_node_command(
                     "file_list" => NodeCommandAction::FileList,
                     "file_read" => NodeCommandAction::FileRead,
                     "file_write" => NodeCommandAction::FileWrite,
+                    "file_mkdir" => NodeCommandAction::FileMkdir,
+                    "file_delete" => NodeCommandAction::FileDelete,
+                    "file_download" => NodeCommandAction::FileDownload,
+                    "file_upload" => NodeCommandAction::FileUpload,
                     "start" => NodeCommandAction::Start,
                     "stop" => NodeCommandAction::Stop,
                     "restart" => NodeCommandAction::Restart,
@@ -1580,7 +1693,16 @@ async fn poll_node_command(
                 } else {
                     None
                 },
-                file_path: if matches!(action.as_str(), "file_list" | "file_read" | "file_write") {
+                file_path: if matches!(
+                    action.as_str(),
+                    "file_list"
+                        | "file_read"
+                        | "file_write"
+                        | "file_mkdir"
+                        | "file_delete"
+                        | "file_download"
+                        | "file_upload"
+                ) {
                     payload
                         .as_ref()
                         .and_then(|value| serde_json::from_str::<FileRequest>(value).ok())
@@ -1593,6 +1715,14 @@ async fn poll_node_command(
                         .as_ref()
                         .and_then(|value| serde_json::from_str::<FileWriteRequest>(value).ok())
                         .map(|request| request.content)
+                } else {
+                    None
+                },
+                file_content_base64: if action.as_str() == "file_upload" {
+                    payload
+                        .as_ref()
+                        .and_then(|value| serde_json::from_str::<FileUploadRequest>(value).ok())
+                        .map(|request| request.content_base64)
                 } else {
                     None
                 },
@@ -1630,7 +1760,7 @@ async fn report_node_command_result(
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid command output"))?;
     if output_json
         .as_ref()
-        .is_some_and(|output| output.len() > 1_100_000)
+        .is_some_and(|output| output.len() > 1_500_000)
     {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,

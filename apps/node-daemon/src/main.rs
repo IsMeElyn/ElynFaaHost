@@ -424,7 +424,13 @@ async fn poll_and_run_command(
 
     let result = if matches!(
         command.action,
-        NodeCommandAction::FileList | NodeCommandAction::FileRead | NodeCommandAction::FileWrite
+        NodeCommandAction::FileList
+            | NodeCommandAction::FileRead
+            | NodeCommandAction::FileWrite
+            | NodeCommandAction::FileMkdir
+            | NodeCommandAction::FileDelete
+            | NodeCommandAction::FileDownload
+            | NodeCommandAction::FileUpload
     ) {
         run_file_command(&command).await
     } else {
@@ -490,6 +496,56 @@ async fn run_file_command(
             })?;
             Ok(Some(serde_json::json!({"written": true})))
         }
+        NodeCommandAction::FileMkdir => {
+            files.create_directory(path).map_err(|_| {
+                elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
+                    "create server directory",
+                )
+            })?;
+            Ok(Some(serde_json::json!({"created": true})))
+        }
+        NodeCommandAction::FileDelete => {
+            files.delete(path).map_err(|_| {
+                elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
+                    "delete server file",
+                )
+            })?;
+            Ok(Some(serde_json::json!({"deleted": true})))
+        }
+        NodeCommandAction::FileDownload => {
+            use base64::Engine;
+            let bytes = files.read_bytes(path).map_err(|_| {
+                elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
+                    "download server file",
+                )
+            })?;
+            Ok(Some(
+                serde_json::json!({"content_base64": base64::engine::general_purpose::STANDARD.encode(bytes)}),
+            ))
+        }
+        NodeCommandAction::FileUpload => {
+            use base64::Engine;
+            let encoded = command.file_content_base64.as_deref().ok_or(
+                elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                    "file upload content is missing",
+                ),
+            )?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| {
+                    elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                        "invalid base64 file content",
+                    )
+                })?;
+            files.write_bytes(path, &bytes).map_err(|_| {
+                elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
+                    "upload server file",
+                )
+            })?;
+            Ok(Some(
+                serde_json::json!({"written": true, "size_bytes": bytes.len()}),
+            ))
+        }
         _ => Err(elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
             "not a file operation",
         )
@@ -519,7 +575,11 @@ async fn run_command(
     match command.action {
         NodeCommandAction::FileList
         | NodeCommandAction::FileRead
-        | NodeCommandAction::FileWrite => {
+        | NodeCommandAction::FileWrite
+        | NodeCommandAction::FileMkdir
+        | NodeCommandAction::FileDelete
+        | NodeCommandAction::FileDownload
+        | NodeCommandAction::FileUpload => {
             Err(elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
                 "file commands use the file handler",
             )
@@ -765,6 +825,7 @@ mod tests {
             input: None,
             file_path: None,
             file_content: None,
+            file_content_base64: None,
         };
         run_command(&running, &command)
             .await
@@ -786,6 +847,7 @@ mod tests {
             input: None,
             file_path: None,
             file_content: None,
+            file_content_base64: None,
         };
         run_command(&exited, &command)
             .await
@@ -817,6 +879,7 @@ mod tests {
             input: None,
             file_path: None,
             file_content: None,
+            file_content_base64: None,
         };
         run_command(&create_runtime, &create_command)
             .await
