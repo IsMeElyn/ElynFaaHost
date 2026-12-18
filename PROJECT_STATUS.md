@@ -27,6 +27,7 @@
 - Verified panel and daemon together against a temporary SQLite database; the panel recorded the node as online.
 - Rust format, workspace checks, tests (4 passed), and Clippy passed with one build job.
 - Code review now prevents stale concurrent credential rotations from replacing a newer credential.
+- Checkpoint `27862a6` is committed and pushed to `origin/feature/node-heartbeat`; it is not merged to `main`.
 
 ## Known issues / blockers
 

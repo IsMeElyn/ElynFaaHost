@@ -2,7 +2,7 @@
 
 ## Current state
 
-Phase 1 foundation is implemented and verified. Phase 2's node heartbeat slice is implemented and tested on branch `feature/node-heartbeat`, separate from `main`. `apps/panel` owns node provisioning and credentials; `apps/node-daemon` sends periodic heartbeats. The panel does not manage Docker yet.
+Phase 1 foundation is implemented and verified. Phase 2's node heartbeat slice is implemented and tested on branch `feature/node-heartbeat`, separate from `main`, at commit `27862a6`. `apps/panel` owns node provisioning and credentials; `apps/node-daemon` sends periodic heartbeats. The panel does not manage Docker yet.
 
 ## Layout
 
