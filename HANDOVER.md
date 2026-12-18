@@ -19,7 +19,7 @@ The repository is at the first Phase 1 foundation slice. `apps/panel` is an Axum
 - Checks: `cargo check --workspace`, `npm run check`, `npm run build`
 - Installer diagnostics: `bash scripts/install.sh --dry-run`
 
-Cargo, Rust, Node.js, and npm are absent here. The installer is read-only and can be inspected without root.
+Rust/Cargo and Node.js/npm commands have not been run because those toolchains are absent here. `bash -n scripts/install.sh scripts/lib/common.sh scripts/lib/detect-os.sh scripts/lib/dependencies.sh`, `bash scripts/install.sh --dry-run`, and `git diff --check` passed. The installer is read-only and can be inspected without root.
 
 ## Configuration
 
@@ -31,7 +31,8 @@ Cargo, Rust, Node.js, and npm are absent here. The installer is read-only and ca
 - The panel binds to loopback by default.
 - Frontend currently presents empty states; actions are disabled and no server operations exist.
 - Docker access, authentication, authorization, node daemon, and installation mutations are not implemented.
-- Git author name/email are unset. Configure an author identity before committing; the remote must not be changed.
+- Local checkpoint: `e3bc51d chore: initialize project foundation` (branch `main`). It used explicit per-command identity `Codex <codex@localhost>` because Git identity is otherwise unset.
+- `git ls-remote --heads origin main` could not authenticate to GitHub over HTTPS. Push was not attempted; retry after credentials are available, first checking the remote branch state.
 
 ## Next steps
 
@@ -39,4 +40,4 @@ Cargo, Rust, Node.js, and npm are absent here. The installer is read-only and ca
 2. Add config parsing/validation and an initial migration.
 3. Connect frontend health indicator to `/api/v1/health` with loading/error states.
 4. Expand installer diagnostics tests before any host-changing installation behavior.
-5. Commit a verified foundation checkpoint and push only after verifying the remote branch state.
+5. Retry remote branch inspection and push after GitHub authentication becomes available.
