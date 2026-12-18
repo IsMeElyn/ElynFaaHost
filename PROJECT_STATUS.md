@@ -41,17 +41,18 @@
 - Phase 3 implementation is complete for create/list/detail, lifecycle, startup/resource configuration, and live console. Docker Engine integration could not be exercised here.
 - Connected safe directory listing, UTF-8 text read, and atomic text write through the authenticated node command queue, panel command-result API, and server UI. File access rejects traversal/symlink escapes, caps listings at 500 entries and text at 1 MiB; writes use a temporary file and atomic rename.
 - Added Linux node host CPU, memory, load average, and uptime sampling to authenticated heartbeats. The panel validates/stores the latest sample and exposes it on the node list; the Nodes UI displays CPU, RAM, and load.
-- Phase 4 remains in progress: directory creation, upload/download, binary editing, per-container metrics, history retention, and monitoring graphs are outstanding.
+- Added Docker CPU, memory, and network counter samples for running containers every ten seconds. The panel validates/stores the latest sample and exposes it on server list/detail; the server detail UI displays current CPU/RAM and RX/TX totals.
+- Phase 4 remains in progress: directory creation, upload/download, binary editing, metric history retention, and monitoring graphs are outstanding.
 
 ## Known issues / blockers
 
 - Rustup is installed under `~/.cargo/bin`, which is not in this agent shell's `PATH`; commands work when that directory is prepended.
 - Installer currently performs diagnostics only; it does not install software or modify the host.
 - Server activity, per-container metrics, historical monitoring, and graphs remain empty preview content.
-- Advanced file operations, monitoring, deletion/reinstall, and customer accounts/ownership are not implemented yet.
+- Advanced file operations, monitoring history/graphs, deletion/reinstall, and customer accounts/ownership are not implemented yet.
 - Docker Engine create/start/stop/restart/kill has not been exercised against a live Engine in this environment.
 - Docker Engine reconfiguration has not been exercised against a live Engine. If recreation fails after removing the old container, the persistent server directory remains, and the panel marks the server `error` for recovery.
 
 ## Next task
 
-Continue Phase 4 with directory creation and bounded upload/download, then add per-container resource collection, bounded metric history, and monitoring graphs. Later backlog: delete/reinstall and customer accounts/ownership. Verify runtime paths against a configured Docker Engine when available.
+Continue Phase 4 with directory creation and bounded upload/download, then store bounded metric history and build monitoring graphs. Later backlog: delete/reinstall and customer accounts/ownership. Verify runtime paths against a configured Docker Engine when available.

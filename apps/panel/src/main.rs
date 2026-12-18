@@ -67,6 +67,13 @@ struct FileWriteRequest {
     path: String,
     content: String,
 }
+#[derive(Deserialize)]
+struct ServerMetricsRequest {
+    cpu_percent: f32,
+    memory_bytes: u64,
+    network_rx_bytes: u64,
+    network_tx_bytes: u64,
+}
 #[derive(Serialize)]
 struct ConsoleServer {
     server_id: Uuid,
@@ -97,6 +104,14 @@ struct NodeMetrics {
     memory_used_bytes: u64,
     load_average: [f32; 3],
     uptime_seconds: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ServerMetrics {
+    cpu_percent: f32,
+    memory_bytes: u64,
+    network_rx_bytes: u64,
+    network_tx_bytes: u64,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -264,6 +279,7 @@ struct ServerSummary {
     last_command_id: Option<Uuid>,
     created_at: String,
     updated_at: String,
+    metrics: Option<ServerMetrics>,
 }
 
 #[derive(Serialize)]
@@ -395,6 +411,10 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v1/servers/:server_id/power", post(power_server))
         .route("/api/v1/nodes/:node_id/heartbeat", post(receive_heartbeat))
         .route("/api/v1/nodes/:node_id/commands", get(poll_node_command))
+        .route(
+            "/api/v1/nodes/:node_id/servers/:server_id/metrics",
+            post(receive_server_metrics),
+        )
         .route(
             "/api/v1/nodes/:node_id/console/servers",
             get(list_node_console_servers),
@@ -708,6 +728,61 @@ async fn receive_console_logs(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn receive_server_metrics(
+    State(state): State<AppState>,
+    Path((node_id, server_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(metrics): Json<ServerMetricsRequest>,
+) -> Result<StatusCode, ApiError> {
+    let node_id =
+        Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
+    let server_id = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    authorize_node(&state.pool, &headers, node_id).await?;
+    if !metrics.cpu_percent.is_finite() || !(0.0..=6400.0).contains(&metrics.cpu_percent) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid server metrics"));
+    }
+    let assigned = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM servers WHERE id = ? AND node_id = ? AND status = 'running'",
+    )
+    .bind(server_id.to_string())
+    .bind(node_id.to_string())
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not authorize server metrics",
+        )
+    })?;
+    if assigned != 1 {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "running server not found on node",
+        ));
+    }
+    let json = serde_json::to_string(&ServerMetrics {
+        cpu_percent: metrics.cpu_percent,
+        memory_bytes: metrics.memory_bytes,
+        network_rx_bytes: metrics.network_rx_bytes,
+        network_tx_bytes: metrics.network_tx_bytes,
+    })
+    .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid server metrics"))?;
+    sqlx::query("UPDATE servers SET metrics_json = ? WHERE id = ? AND node_id = ?")
+        .bind(json)
+        .bind(server_id.to_string())
+        .bind(node_id.to_string())
+        .execute(&state.pool)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not store server metrics",
+            )
+        })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn register_node(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -786,9 +861,10 @@ type ServerSummaryRow = (
     Option<String>,
     String,
     String,
+    Option<String>,
 );
 
-const SERVER_SUMMARY_COLUMNS: &str = "id, node_id, name, image, status, memory_bytes, cpu_millis, process_limit, last_error, last_command_id, created_at, updated_at";
+const SERVER_SUMMARY_COLUMNS: &str = "id, node_id, name, image, status, memory_bytes, cpu_millis, process_limit, last_error, last_command_id, created_at, updated_at, metrics_json";
 
 async fn list_servers(
     State(state): State<AppState>,
@@ -815,7 +891,7 @@ async fn get_server(
     authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
     let server_id = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
-    let row = sqlx::query_as::<_, (String, String, String, String, String, i64, i64, i64, Option<String>, Option<String>, String, String, Option<String>, String, String)>(
+    let row = sqlx::query_as::<_, (String, String, String, String, String, i64, i64, i64, Option<String>, Option<String>, String, String, Option<String>, Option<String>, String, String)>(
         &format!("SELECT {SERVER_SUMMARY_COLUMNS}, startup_command, environment_json, ports_json FROM servers WHERE id = ?"),
     )
     .bind(server_id.to_string())
@@ -836,6 +912,7 @@ async fn get_server(
         last_command,
         created,
         updated,
+        metrics,
         startup,
         environment,
         ports,
@@ -853,6 +930,7 @@ async fn get_server(
         last_command,
         created,
         updated,
+        metrics,
     ))?;
     Ok(Json(ServerDetail {
         summary,
@@ -1158,6 +1236,7 @@ fn server_summary(row: ServerSummaryRow) -> Result<ServerSummary, ApiError> {
         last_command_id: row.9.and_then(|id| Uuid::parse_str(&id).ok()),
         created_at: row.10,
         updated_at: row.11,
+        metrics: row.12.and_then(|json| serde_json::from_str(&json).ok()),
     })
 }
 
@@ -2139,6 +2218,20 @@ mod tests {
             .await
             .expect("router should respond");
         assert_eq!(input_result.status(), StatusCode::NO_CONTENT);
+        let metrics_response = app.clone().oneshot(request(
+            "POST", &format!("/api/v1/nodes/{node_id}/servers/{server_id}/metrics"), Some(token),
+            Some(r#"{"cpu_percent":12.5,"memory_bytes":67108864,"network_rx_bytes":123,"network_tx_bytes":456}"#),
+        )).await.expect("router should respond");
+        assert_eq!(metrics_response.status(), StatusCode::NO_CONTENT);
+        let server_metrics = app
+            .clone()
+            .oneshot(request("GET", &detail_uri, Some(bootstrap), None))
+            .await
+            .expect("router should respond");
+        assert_eq!(
+            response_json(server_metrics).await["metrics"]["cpu_percent"],
+            12.5
+        );
         let file_list = app
             .clone()
             .oneshot(request(

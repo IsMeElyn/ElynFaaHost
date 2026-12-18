@@ -13,6 +13,7 @@
     cpu_millis: number;
     process_limit: number;
     last_error: string | null;
+    metrics: { cpu_percent: number; memory_bytes: number; network_rx_bytes: number; network_tx_bytes: number } | null;
     created_at: string;
   };
   type ServerDetail = ServerSummary & {
@@ -423,7 +424,7 @@
             {#if selectedServer}
               <article class="panel server-detail">
                 <div class="panel-heading"><div><h3>{selectedServer.name}</h3><p>{selectedServer.id}</p></div><span class="status-pill" class:running={selectedServer.status === 'running'}>{selectedServer.status}</span></div>
-                <dl><dt>Node</dt><dd>{nodes.find((node) => node.node_id === selectedServer?.node_id)?.name ?? selectedServer.node_id}</dd><dt>Image</dt><dd>{selectedServer.image}</dd><dt>Memory</dt><dd>{Math.round(selectedServer.memory_bytes / 1024 / 1024)} MB</dd><dt>CPU</dt><dd>{selectedServer.cpu_millis} millicores</dd><dt>Process limit</dt><dd>{selectedServer.process_limit}</dd><dt>Startup</dt><dd>{selectedServer.startup_command ?? 'Image default'}</dd><dt>Ports</dt><dd>{selectedServer.ports.map((port) => `${port.host_port} → ${port.container_port}/${port.protocol}`).join(', ') || 'None'}</dd></dl>
+                <dl><dt>Node</dt><dd>{nodes.find((node) => node.node_id === selectedServer?.node_id)?.name ?? selectedServer.node_id}</dd><dt>Image</dt><dd>{selectedServer.image}</dd><dt>Memory limit</dt><dd>{Math.round(selectedServer.memory_bytes / 1024 / 1024)} MB</dd><dt>CPU limit</dt><dd>{selectedServer.cpu_millis} millicores</dd><dt>Process limit</dt><dd>{selectedServer.process_limit}</dd><dt>Live CPU</dt><dd>{selectedServer.metrics ? `${selectedServer.metrics.cpu_percent.toFixed(1)}%` : 'Waiting for sample'}</dd><dt>Live RAM</dt><dd>{selectedServer.metrics ? `${Math.round(selectedServer.metrics.memory_bytes / 1024 / 1024)} MB` : 'Waiting for sample'}</dd><dt>Network</dt><dd>{selectedServer.metrics ? `RX ${selectedServer.metrics.network_rx_bytes} B · TX ${selectedServer.metrics.network_tx_bytes} B` : 'Waiting for sample'}</dd><dt>Startup</dt><dd>{selectedServer.startup_command ?? 'Image default'}</dd><dt>Ports</dt><dd>{selectedServer.ports.map((port) => `${port.host_port} → ${port.container_port}/${port.protocol}`).join(', ') || 'None'}</dd></dl>
                 {#if selectedServer.last_error}<div class="notice error">{selectedServer.last_error}</div>{/if}
                 <div class="power-actions"><button class="quiet-button bordered" disabled={!['offline', 'error'].includes(selectedServer.status)} on:click={editServerConfig}>Edit config</button><button class="primary-button" disabled={selectedServer.status !== 'offline' && selectedServer.status !== 'error'} on:click={() => powerServer('start')}>Start</button><button class="quiet-button bordered" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('restart')}>Restart</button><button class="quiet-button bordered" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('stop')}>Stop</button><button class="danger-button" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('kill')}>Kill</button></div>
               </article>

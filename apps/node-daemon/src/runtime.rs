@@ -7,6 +7,7 @@ use bollard::{
     },
     query_parameters::{
         AttachContainerOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
+        StatsOptionsBuilder,
     },
     Docker, API_DEFAULT_VERSION,
 };
@@ -60,6 +61,14 @@ pub struct ContainerSpec {
     pub startup_command: Option<String>,
     pub environment: BTreeMap<String, String>,
     pub ports: Vec<PortMapping>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContainerMetrics {
+    pub cpu_percent: f32,
+    pub memory_bytes: u64,
+    pub network_rx_bytes: u64,
+    pub network_tx_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +254,71 @@ impl DockerRuntime {
             .flush()
             .await
             .map_err(|_| RuntimeError::OperationFailed("flush container input"))
+    }
+
+    pub async fn container_metrics(&self, id: Uuid) -> Result<ContainerMetrics, RuntimeError> {
+        use futures_util::StreamExt;
+        let options = StatsOptionsBuilder::default()
+            .stream(false)
+            .one_shot(true)
+            .build();
+        let mut stream = self.docker.stats(&container_name(id), Some(options));
+        let stats = stream
+            .next()
+            .await
+            .ok_or(RuntimeError::OperationFailed("read container metrics"))?
+            .map_err(|_| RuntimeError::OperationFailed("read container metrics"))?;
+        let cpu = stats.cpu_stats.as_ref();
+        let previous_cpu = stats.precpu_stats.as_ref();
+        let current_total = cpu
+            .and_then(|value| value.cpu_usage.as_ref())
+            .and_then(|value| value.total_usage)
+            .unwrap_or(0);
+        let previous_total = previous_cpu
+            .and_then(|value| value.cpu_usage.as_ref())
+            .and_then(|value| value.total_usage)
+            .unwrap_or(0);
+        let system_delta = cpu
+            .and_then(|value| value.system_cpu_usage)
+            .unwrap_or(0)
+            .saturating_sub(
+                previous_cpu
+                    .and_then(|value| value.system_cpu_usage)
+                    .unwrap_or(0),
+            );
+        let cpu_delta = current_total.saturating_sub(previous_total);
+        let online_cpus = cpu.and_then(|value| value.online_cpus).unwrap_or(1).max(1);
+        let cpu_percent = if system_delta == 0 {
+            0.0
+        } else {
+            100.0 * cpu_delta as f32 / system_delta as f32 * online_cpus as f32
+        };
+        let memory = stats.memory_stats.as_ref();
+        let usage = memory.and_then(|value| value.usage).unwrap_or(0);
+        let cache = memory
+            .and_then(|value| value.stats.as_ref())
+            .and_then(|value| value.get("inactive_file").or_else(|| value.get("cache")))
+            .copied()
+            .unwrap_or(0);
+        let memory_bytes = usage.saturating_sub(cache);
+        let (network_rx_bytes, network_tx_bytes) = stats
+            .networks
+            .as_ref()
+            .map(|networks| {
+                networks.values().fold((0_u64, 0_u64), |(rx, tx), value| {
+                    (
+                        rx.saturating_add(value.rx_bytes.unwrap_or(0)),
+                        tx.saturating_add(value.tx_bytes.unwrap_or(0)),
+                    )
+                })
+            })
+            .unwrap_or_default();
+        Ok(ContainerMetrics {
+            cpu_percent: cpu_percent.clamp(0.0, online_cpus as f32 * 100.0),
+            memory_bytes,
+            network_rx_bytes,
+            network_tx_bytes,
+        })
     }
 }
 

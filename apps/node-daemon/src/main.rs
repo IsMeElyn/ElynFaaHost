@@ -144,6 +144,14 @@ struct ConsoleLine {
     line: String,
 }
 
+#[derive(Serialize)]
+struct ContainerMetricsBatch {
+    cpu_percent: f32,
+    memory_bytes: u64,
+    network_rx_bytes: u64,
+    network_tx_bytes: u64,
+}
+
 fn read_config() -> Result<Config, Box<dyn std::error::Error>> {
     let panel_url = env::var("ELYNS_PANEL_URL")?.parse::<Url>()?;
     let node_id = env::var("ELYNS_NODE_ID")?.parse::<Uuid>()?;
@@ -233,6 +241,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     console_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let mut seen_console_lines: HashMap<Uuid, Vec<String>> = HashMap::new();
     let mut metrics_collector = MetricsCollector::default();
+    let mut server_metrics_interval = time::interval(Duration::from_secs(10));
+    server_metrics_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let mut interval = time::interval(config.interval);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
 
@@ -254,11 +264,74 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tracing::debug!(%error, "console log poll failed");
                 }
             }
+            _ = server_metrics_interval.tick() => {
+                if let Err(error) = poll_server_metrics(&client, &config.panel_url, &console_servers_endpoint, &config.token, config.node_id).await {
+                    tracing::debug!(%error, "server metrics poll failed");
+                }
+            }
             signal = tokio::signal::ctrl_c() => {
                 signal?;
                 tracing::info!("node daemon shutting down");
                 break;
             }
+        }
+    }
+    Ok(())
+}
+
+async fn poll_server_metrics(
+    client: &Client,
+    panel_url: &Url,
+    servers_endpoint: &Url,
+    token: &str,
+    node_id: Uuid,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let response = client
+        .get(servers_endpoint.clone())
+        .bearer_auth(token)
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "panel returned HTTP {} for metrics server list",
+            response.status()
+        )
+        .into());
+    }
+    let servers = response.json::<Vec<ConsoleServer>>().await?;
+    if servers.is_empty() {
+        return Ok(());
+    }
+    let runtime = DockerRuntime::connect_from_env()?;
+    for server in servers {
+        let metrics = match runtime.container_metrics(server.server_id).await {
+            Ok(metrics) => metrics,
+            Err(error) => {
+                tracing::debug!(server_id = %server.server_id, %error, "could not read server metrics");
+                continue;
+            }
+        };
+        let endpoint = panel_url.join(&format!(
+            "api/v1/nodes/{node_id}/servers/{}/metrics",
+            server.server_id
+        ))?;
+        let response = client
+            .post(endpoint)
+            .bearer_auth(token)
+            .json(&ContainerMetricsBatch {
+                cpu_percent: metrics.cpu_percent,
+                memory_bytes: metrics.memory_bytes,
+                network_rx_bytes: metrics.network_rx_bytes,
+                network_tx_bytes: metrics.network_tx_bytes,
+            })
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "panel returned HTTP {} for server metrics",
+                response.status()
+            )
+            .into());
         }
     }
     Ok(())
