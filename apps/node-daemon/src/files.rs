@@ -183,6 +183,26 @@ impl ServerFiles {
         }
     }
 
+    pub fn rename_or_move(&self, source: &str, destination: &str) -> Result<(), FileError> {
+        let (source_parent, source_name) = self.open_parent(source)?;
+        let (destination_parent, destination_name) = self.open_parent(destination)?;
+        let source_path = descriptor_path(&source_parent)?.join(source_name);
+        let destination_path = descriptor_path(&destination_parent)?.join(destination_name);
+        let metadata = fs::symlink_metadata(&source_path).map_err(map_io)?;
+        if metadata.file_type().is_symlink() || (!metadata.is_file() && !metadata.is_dir()) {
+            return Err(FileError::NotRegularFile);
+        }
+        if fs::symlink_metadata(&destination_path).is_ok() {
+            return Err(FileError::Io);
+        }
+        fs::rename(source_path, destination_path).map_err(map_io)
+    }
+
+    pub fn copy_file(&self, source: &str, destination: &str) -> Result<(), FileError> {
+        let bytes = self.read_bytes(source)?;
+        self.write_bytes(destination, &bytes)
+    }
+
     fn open_parent(&self, relative: &str) -> Result<(File, std::ffi::OsString), FileError> {
         let relative_path = Path::new(relative);
         validate_relative(relative_path)?;
@@ -356,5 +376,28 @@ mod tests {
         files.delete("new-dir/data.bin").unwrap();
         files.delete("new-dir").unwrap();
         assert!(!temp.path().join(id.to_string()).join("new-dir").exists());
+    }
+
+    #[test]
+    fn copies_moves_and_renames_entries_inside_server_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let (id, files) = server_files(temp.path());
+        files.write_bytes("source.bin", &[7, 0, 255]).unwrap();
+        files.copy_file("source.bin", "copy.bin").unwrap();
+        assert_eq!(files.read_bytes("copy.bin").unwrap(), vec![7, 0, 255]);
+        files.rename_or_move("copy.bin", "renamed.bin").unwrap();
+        files.create_directory("nested").unwrap();
+        files
+            .rename_or_move("renamed.bin", "nested/moved.bin")
+            .unwrap();
+        assert_eq!(
+            files.read_bytes("nested/moved.bin").unwrap(),
+            vec![7, 0, 255]
+        );
+        assert_eq!(
+            files.rename_or_move("nested/moved.bin", "../escape"),
+            Err(FileError::InvalidPath)
+        );
+        assert!(temp.path().join(id.to_string()).join("source.bin").exists());
     }
 }

@@ -73,6 +73,11 @@ struct FileUploadRequest {
     content_base64: String,
 }
 #[derive(Deserialize)]
+struct FileTransferRequest {
+    path: String,
+    destination: String,
+}
+#[derive(Deserialize)]
 struct ServerMetricsRequest {
     cpu_percent: f32,
     memory_bytes: u64,
@@ -153,6 +158,9 @@ enum NodeCommandAction {
     FileDelete,
     FileDownload,
     FileUpload,
+    FileRename,
+    FileMove,
+    FileCopy,
     Start,
     Stop,
     Restart,
@@ -172,6 +180,9 @@ impl NodeCommandAction {
             Self::FileDelete => "file_delete",
             Self::FileDownload => "file_download",
             Self::FileUpload => "file_upload",
+            Self::FileRename => "file_rename",
+            Self::FileMove => "file_move",
+            Self::FileCopy => "file_copy",
             Self::Start => "start",
             Self::Stop => "stop",
             Self::Restart => "restart",
@@ -234,6 +245,7 @@ struct NodeCommand {
     file_path: Option<String>,
     file_content: Option<String>,
     file_content_base64: Option<String>,
+    file_destination: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -462,6 +474,18 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/servers/:server_id/files/upload",
             post(queue_file_upload),
+        )
+        .route(
+            "/api/v1/servers/:server_id/files/rename",
+            post(queue_file_rename),
+        )
+        .route(
+            "/api/v1/servers/:server_id/files/move",
+            post(queue_file_move),
+        )
+        .route(
+            "/api/v1/servers/:server_id/files/copy",
+            post(queue_file_copy),
         )
         .route("/api/v1/servers/:server_id/power", post(power_server))
         .route("/api/v1/nodes/:node_id/heartbeat", post(receive_heartbeat))
@@ -718,6 +742,96 @@ async fn queue_file_upload(
         NodeCommandAction::FileUpload,
     )
     .await
+}
+
+async fn queue_file_transfer(
+    state: AppState,
+    server_id: String,
+    headers: HeaderMap,
+    request: FileTransferRequest,
+    action: NodeCommandAction,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    let payload = serde_json::json!({"path": request.path, "destination": request.destination});
+    queue_file_payload(state, server_id, headers, payload, action).await
+}
+
+async fn queue_file_rename(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<FileTransferRequest>,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    queue_file_transfer(
+        state,
+        server_id,
+        headers,
+        request,
+        NodeCommandAction::FileRename,
+    )
+    .await
+}
+async fn queue_file_move(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<FileTransferRequest>,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    queue_file_transfer(
+        state,
+        server_id,
+        headers,
+        request,
+        NodeCommandAction::FileMove,
+    )
+    .await
+}
+async fn queue_file_copy(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<FileTransferRequest>,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    queue_file_transfer(
+        state,
+        server_id,
+        headers,
+        request,
+        NodeCommandAction::FileCopy,
+    )
+    .await
+}
+
+async fn queue_file_payload(
+    state: AppState,
+    server_id: String,
+    headers: HeaderMap,
+    payload: serde_json::Value,
+    action: NodeCommandAction,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    let server_uuid = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    let request: FileTransferRequest = serde_json::from_value(payload.clone())
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid server file paths"))?;
+    if request.path.len() > 512
+        || request.destination.len() > 512
+        || request.path.contains('\0')
+        || request.destination.contains('\0')
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid server file paths",
+        ));
+    }
+    let node_id = sqlx::query_scalar::<_, String>("SELECT servers.node_id FROM servers JOIN nodes ON nodes.id = servers.node_id WHERE servers.id = ? AND nodes.status = 'online' AND nodes.revoked_at IS NULL")
+        .bind(server_uuid.to_string()).fetch_optional(&state.pool).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read server"))?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "server or online node not found"))?;
+    let command_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO node_commands (id, node_id, server_id, action, payload) VALUES (?, ?, ?, ?, ?)")
+        .bind(command_id.to_string()).bind(node_id).bind(server_uuid.to_string()).bind(action.as_str()).bind(payload.to_string())
+        .execute(&state.pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not queue file operation"))?;
+    Ok((StatusCode::ACCEPTED, Json(CommandResponse { command_id })))
 }
 
 async fn queue_file_operation(
@@ -1672,6 +1786,9 @@ async fn poll_node_command(
                     "file_delete" => NodeCommandAction::FileDelete,
                     "file_download" => NodeCommandAction::FileDownload,
                     "file_upload" => NodeCommandAction::FileUpload,
+                    "file_rename" => NodeCommandAction::FileRename,
+                    "file_move" => NodeCommandAction::FileMove,
+                    "file_copy" => NodeCommandAction::FileCopy,
                     "start" => NodeCommandAction::Start,
                     "stop" => NodeCommandAction::Stop,
                     "restart" => NodeCommandAction::Restart,
@@ -1702,6 +1819,9 @@ async fn poll_node_command(
                         | "file_delete"
                         | "file_download"
                         | "file_upload"
+                        | "file_rename"
+                        | "file_move"
+                        | "file_copy"
                 ) {
                     payload
                         .as_ref()
@@ -1723,6 +1843,17 @@ async fn poll_node_command(
                         .as_ref()
                         .and_then(|value| serde_json::from_str::<FileUploadRequest>(value).ok())
                         .map(|request| request.content_base64)
+                } else {
+                    None
+                },
+                file_destination: if matches!(
+                    action.as_str(),
+                    "file_rename" | "file_move" | "file_copy"
+                ) {
+                    payload
+                        .as_ref()
+                        .and_then(|value| serde_json::from_str::<FileTransferRequest>(value).ok())
+                        .map(|request| request.destination)
                 } else {
                     None
                 },

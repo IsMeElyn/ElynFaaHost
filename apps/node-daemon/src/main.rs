@@ -546,6 +546,28 @@ async fn run_file_command(
                 serde_json::json!({"written": true, "size_bytes": bytes.len()}),
             ))
         }
+        NodeCommandAction::FileRename | NodeCommandAction::FileMove => {
+            let destination = command.file_destination.as_deref().ok_or(
+                elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                    "file destination is missing",
+                ),
+            )?;
+            files.rename_or_move(path, destination).map_err(|_| {
+                elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed("move server file")
+            })?;
+            Ok(Some(serde_json::json!({"moved": true})))
+        }
+        NodeCommandAction::FileCopy => {
+            let destination = command.file_destination.as_deref().ok_or(
+                elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                    "file destination is missing",
+                ),
+            )?;
+            files.copy_file(path, destination).map_err(|_| {
+                elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed("copy server file")
+            })?;
+            Ok(Some(serde_json::json!({"copied": true})))
+        }
         _ => Err(elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
             "not a file operation",
         )
@@ -579,7 +601,10 @@ async fn run_command(
         | NodeCommandAction::FileMkdir
         | NodeCommandAction::FileDelete
         | NodeCommandAction::FileDownload
-        | NodeCommandAction::FileUpload => {
+        | NodeCommandAction::FileUpload
+        | NodeCommandAction::FileRename
+        | NodeCommandAction::FileMove
+        | NodeCommandAction::FileCopy => {
             Err(elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
                 "file commands use the file handler",
             )
@@ -826,6 +851,7 @@ mod tests {
             file_path: None,
             file_content: None,
             file_content_base64: None,
+            file_destination: None,
         };
         run_command(&running, &command)
             .await
@@ -848,6 +874,7 @@ mod tests {
             file_path: None,
             file_content: None,
             file_content_base64: None,
+            file_destination: None,
         };
         run_command(&exited, &command)
             .await
@@ -880,6 +907,7 @@ mod tests {
             file_path: None,
             file_content: None,
             file_content_base64: None,
+            file_destination: None,
         };
         run_command(&create_runtime, &create_command)
             .await

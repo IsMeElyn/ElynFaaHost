@@ -97,6 +97,9 @@ pub enum NodeCommandAction {
     FileDelete,
     FileDownload,
     FileUpload,
+    FileRename,
+    FileMove,
+    FileCopy,
     Start,
     Stop,
     Restart,
@@ -113,6 +116,7 @@ pub struct NodeCommand {
     pub file_path: Option<String>,
     pub file_content: Option<String>,
     pub file_content_base64: Option<String>,
+    pub file_destination: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

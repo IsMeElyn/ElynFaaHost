@@ -45,17 +45,18 @@
 - Added bounded metric history retention (20,160 samples/server, about seven days), six range options, and lightweight CPU/memory graphs on server detail.
 - Added matching bounded node metric history and range API; selecting a node displays CPU/memory history.
 - Added bounded binary upload/download (1 MiB), directory creation, and file/empty-directory deletion to the async node file-operation pipeline. Uploads use base64 transport and atomic node-side writes; downloads stay within the same size cap. The server Files UI now exposes create directory, upload, download, and delete actions. Migration `0013` extends queued command actions.
-- Phase 4 remains in progress: safe create-file, rename/move/copy, archive/extract, and end-to-end event-stream checks remain outstanding.
+- Added file/directory rename and move plus bounded regular-file copy, with source/destination validation on the node and UI actions. Migration `0014` extends queued command actions. Unit tests cover copy, rename, move, and traversal rejection.
+- Phase 4 remains in progress: archive/extract and end-to-end event-stream checks remain outstanding; create-file is available through upload or text save.
 
 ## Known issues / blockers
 
 - Rustup is installed under `~/.cargo/bin`, which is not in this agent shell's `PATH`; commands work when that directory is prepended.
 - Installer currently performs diagnostics only; it does not install software or modify the host.
 - Server activity, per-container metrics, historical monitoring, and graphs remain empty preview content.
-- File rename/move/copy, archive/extract, server deletion/reinstall, and customer accounts/ownership are not implemented yet.
+- Archive/extract, server deletion/reinstall, and customer accounts/ownership are not implemented yet.
 - Docker Engine create/start/stop/restart/kill has not been exercised against a live Engine in this environment.
 - Docker Engine reconfiguration has not been exercised against a live Engine. If recreation fails after removing the old container, the persistent server directory remains, and the panel marks the server `error` for recovery.
 
 ## Next task
 
-Continue Phase 4 with safe rename/move/copy and archive/extract operations. Later backlog: deletion/reinstall and customer accounts/ownership. Verify metrics against a configured Docker Engine when available.
+Continue Phase 4 with bounded archive/extract operations and end-to-end console stream verification. Later backlog: deletion/reinstall and customer accounts/ownership. Verify metrics against a configured Docker Engine when available.

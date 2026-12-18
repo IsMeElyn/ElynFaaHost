@@ -286,10 +286,10 @@
     }
   }
 
-  async function runFileOperation(operation: 'list' | 'read' | 'write' | 'mkdir' | 'delete' | 'download' | 'upload', path: string, content?: string): Promise<unknown> {
+  async function runFileOperation(operation: 'list' | 'read' | 'write' | 'mkdir' | 'delete' | 'download' | 'upload' | 'rename' | 'move' | 'copy', path: string, content?: string, destination?: string): Promise<unknown> {
     if (!selectedServer) throw new Error('Pilih server terlebih dahulu.');
     const response = await adminFetch<{ command_id: string }>(`/api/v1/servers/${selectedServer.id}/files/${operation}`, {
-      method: 'POST', body: JSON.stringify(operation === 'write' ? { path, content } : operation === 'upload' ? { path, content_base64: content } : { path })
+      method: 'POST', body: JSON.stringify(['rename', 'move', 'copy'].includes(operation) ? { path, destination } : operation === 'write' ? { path, content } : operation === 'upload' ? { path, content_base64: content } : { path })
     });
     for (let attempt = 0; attempt < 140; attempt += 1) {
       const status = await adminFetch<{ status: string; error: string | null; result: unknown }>(`/api/v1/nodes/${selectedServer.node_id}/commands/${response.command_id}`);
@@ -387,6 +387,20 @@
       const url = URL.createObjectURL(new Blob([bytes]));
       const anchor = document.createElement('a'); anchor.href = url; anchor.download = entry.name; anchor.click(); URL.revokeObjectURL(url);
     } catch (error) { adminError = error instanceof Error ? error.message : 'Could not download file.'; }
+    finally { filesBusy = false; }
+  }
+
+  async function transferServerEntry(operation: 'rename' | 'move' | 'copy', entry: ServerFileEntry) {
+    const source = filePath ? `${filePath}/${entry.name}` : entry.name;
+    const defaultDestination = operation === 'rename' ? (filePath ? `${filePath}/` : '') + entry.name : '';
+    const destination = window.prompt(`${operation} destination path`, defaultDestination);
+    if (!destination || destination === source) return;
+    filesBusy = true;
+    try {
+      await runFileOperation(operation, source, undefined, destination);
+      await listServerFiles();
+      adminNotice = `${source} ${operation}d to ${destination}.`;
+    } catch (error) { adminError = error instanceof Error ? error.message : `Could not ${operation} entry.`; }
     finally { filesBusy = false; }
   }
 
@@ -524,7 +538,7 @@
               <article class="panel file-panel">
                 <div class="panel-heading"><div><h3>Files</h3><p>Server data directory · files up to 1 MiB</p></div><div class="file-toolbar"><input aria-label="Directory path" placeholder="/" bind:value={filePath} /><button class="quiet-button bordered" disabled={filesBusy} on:click={() => listServerFiles()}>Load</button><button class="quiet-button bordered" disabled={filesBusy || !filePath} on:click={() => listServerFiles(filePath.split('/').slice(0, -1).join('/'))}>Up</button><button class="quiet-button bordered" disabled={filesBusy} on:click={createServerDirectory}>New directory</button><label class="quiet-button bordered">Upload<input type="file" hidden disabled={filesBusy} on:change={uploadServerFile} /></label></div></div>
                 <div class="file-browser">
-                  <div class="file-entries">{#if fileEntries.length === 0}<p class="console-empty">Load a directory to browse server files.</p>{/if}{#each fileEntries as entry}<div class="file-entry"><button class="file-entry-open" disabled={filesBusy || (entry.kind !== 'file' && entry.kind !== 'directory')} on:click={() => openServerFile(entry)}><span>{entry.kind === 'directory' ? '▸' : entry.kind === 'file' ? '·' : '×'} {entry.name}</span><small>{entry.kind === 'file' ? `${entry.size_bytes} bytes` : entry.kind}</small></button>{#if entry.kind === 'file'}<button class="quiet-button bordered" disabled={filesBusy} on:click={() => downloadServerFile(entry)}>Download</button>{/if}<button class="danger-button" disabled={filesBusy || entry.kind === 'other'} on:click={() => deleteServerEntry(entry)}>Delete</button></div>{/each}</div>
+                  <div class="file-entries">{#if fileEntries.length === 0}<p class="console-empty">Load a directory to browse server files.</p>{/if}{#each fileEntries as entry}<div class="file-entry"><button class="file-entry-open" disabled={filesBusy || (entry.kind !== 'file' && entry.kind !== 'directory')} on:click={() => openServerFile(entry)}><span>{entry.kind === 'directory' ? '▸' : entry.kind === 'file' ? '·' : '×'} {entry.name}</span><small>{entry.kind === 'file' ? `${entry.size_bytes} bytes` : entry.kind}</small></button>{#if entry.kind === 'file'}<button class="quiet-button bordered" disabled={filesBusy} on:click={() => downloadServerFile(entry)}>Download</button><button class="quiet-button bordered" disabled={filesBusy} on:click={() => transferServerEntry('copy', entry)}>Copy</button>{/if}{#if entry.kind === 'file' || entry.kind === 'directory'}<button class="quiet-button bordered" disabled={filesBusy} on:click={() => transferServerEntry('rename', entry)}>Rename</button><button class="quiet-button bordered" disabled={filesBusy} on:click={() => transferServerEntry('move', entry)}>Move</button>{/if}<button class="danger-button" disabled={filesBusy || entry.kind === 'other'} on:click={() => deleteServerEntry(entry)}>Delete</button></div>{/each}</div>
                   {#if openedFile}<div class="file-editor"><div class="file-editor-heading"><code>{openedFile}</code><button class="primary-button" disabled={filesBusy} on:click={saveServerFile}>{filesBusy ? 'Working…' : 'Save'}</button></div><textarea aria-label="File contents" bind:value={fileContent} rows="14" spellcheck="false"></textarea></div>{/if}
                 </div>
               </article>
