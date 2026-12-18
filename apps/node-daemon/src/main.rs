@@ -1,3 +1,4 @@
+use elynfaahost_node_daemon::runtime::{DockerRuntime, Runtime};
 use reqwest::{Client, StatusCode, Url};
 use serde::Serialize;
 use std::{env, net::IpAddr, time::Duration};
@@ -76,6 +77,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+
+    match env::args().nth(1).as_deref() {
+        Some("--check-runtime") => {
+            let runtime = DockerRuntime::connect_from_env()?;
+            runtime.check_engine().await?;
+            println!("Local Docker Engine is reachable.");
+            return Ok(());
+        }
+        Some("--help") | Some("-h") => {
+            println!("Usage: elynfaahost-node-daemon [--check-runtime]\n\nWithout arguments, sends periodic panel heartbeats. --check-runtime verifies the configured local Docker Engine socket.");
+            return Ok(());
+        }
+        Some(_) => return Err("unknown option; use --help".into()),
+        None => {}
+    }
 
     let config = read_config()?;
     let client = Client::builder().timeout(Duration::from_secs(10)).build()?;

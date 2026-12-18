@@ -2,12 +2,12 @@
 
 ## Current state
 
-Phase 1 foundation is implemented and verified. Phase 2's node heartbeat slice is implemented and tested on branch `feature/node-heartbeat`, separate from `main`, at commit `27862a6`. `apps/panel` owns node provisioning and credentials; `apps/node-daemon` sends periodic heartbeats. The panel does not manage Docker yet.
+Phase 1 foundation is implemented and verified. Phase 2 heartbeat is on `feature/node-heartbeat` at `27862a6`. The current working branch `feature/docker-runtime` adds a Bollard Docker adapter in `apps/node-daemon`; it has configuration-level tests, but no live Docker Engine is available here. Panel-to-node server commands are not implemented.
 
 ## Layout
 
 - `apps/panel/`: Rust panel process.
-- `apps/node-daemon/`: node process, currently heartbeat client only.
+- `apps/node-daemon/`: node heartbeat process and Docker runtime adapter.
 - `frontend/`: Svelte/Vite UI.
 - `scripts/`: installer diagnostics and shell helpers.
 - `docs/`: architecture, deployment, and handover documentation.
@@ -23,7 +23,7 @@ Phase 1 foundation is implemented and verified. Phase 2's node heartbeat slice i
 
 Phase 1 Rust/frontend checks and Phase 2 Rust tests/Clippy passed. Rustup binaries are installed in `~/.cargo/bin`, which must be added to `PATH` in shells that do not source `~/.cargo/env`. ShellCheck, Bash syntax, installer dry-run, and live health/node heartbeat requests passed. The workspace has four Rust tests across the panel and daemon.
 
-Node protocol tests passed (3 panel tests and 1 daemon test), and a live panel/daemon heartbeat round trip set the test node status to `online`. Use `cargo test --workspace -j 1`; an earlier parallel dependency build caused rustc to SIGSEGV in this constrained environment. Node provisioning requires `ELYNS_BOOTSTRAP_TOKEN` of at least 32 characters.
+Node protocol tests passed (3 panel tests); daemon tests passed (1 URL policy and 3 runtime tests). A live panel/daemon heartbeat round trip set the test node status to `online`. Docker Engine is not installed, so use `--check-runtime` only after configuring a local Engine. Use `cargo test --workspace -j 1`; an earlier parallel dependency build caused rustc to SIGSEGV in this constrained environment. Node provisioning requires `ELYNS_BOOTSTRAP_TOKEN` of at least 32 characters.
 
 ## Configuration
 
@@ -34,14 +34,13 @@ Node protocol tests passed (3 panel tests and 1 daemon test), and a live panel/d
 - SQLite is the initial database; migration `0001_nodes.sql` defines node credentials and heartbeat timestamps.
 - The panel binds to loopback by default.
 - Frontend currently presents empty states; actions are disabled and no server operations exist.
-- Docker access, user authentication/RBAC, offline timeout detection, and installation mutations are not implemented.
+- Panel-driven Docker operations, user authentication/RBAC, offline timeout detection, and installation mutations are not implemented.
 - Initial foundation checkpoint: `e3bc51d chore: initialize project foundation`.
 - Git author identity is unset globally/locally; commits use explicit per-command identity `Codex <codex@localhost>`.
 
 ## Next steps
 
-1. Add a runtime interface and Docker adapter inside `apps/node-daemon`.
-2. Test Docker argument/resource restrictions without exposing the Docker socket to the panel.
-3. Verify lifecycle behavior against a real Docker Engine before marking that milestone complete.
-4. Add node offline detection and audit events with bounded polling.
-5. Expand installer diagnostics tests before any host-changing installation behavior.
+1. Wire authenticated panel-to-node command delivery and server lifecycle through the adapter.
+2. Verify create/start/stop/remove against a real Docker Engine; it is absent in this environment.
+3. Add node offline detection and audit events with bounded polling.
+4. Expand installer diagnostics tests before any host-changing installation behavior.

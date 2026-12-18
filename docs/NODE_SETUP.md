@@ -2,7 +2,7 @@
 
 # Node setup
 
-The initial daemon currently sends heartbeats only. It does not control Docker or game servers.
+The daemon sends heartbeats and includes a local Docker runtime adapter. Server operations are not yet connected to panel commands or APIs.
 
 ## Provision on the panel
 
@@ -22,7 +22,10 @@ Node administration endpoints are listed in [API.md](API.md). Rotating the token
 | `ELYNS_NODE_TOKEN` | yes | One-time per-node bearer credential |
 | `ELYNS_HEARTBEAT_INTERVAL_SECONDS` | no | 5–300 seconds; default 30 |
 | `RUST_LOG` | no | Tracing filter; default `info` |
+| `ELYNS_DOCKER_SOCKET` | no | Docker Engine Unix socket; default `/var/run/docker.sock` |
+| `ELYNS_SERVER_ROOT` | no | Host data root; default `/var/lib/elynfaahost/servers` |
+| `ELYNS_CONTAINER_UID_GID` | no | Container process UID:GID; default `1000:1000`, root is rejected |
 
 Start with `cargo run -p elynfaahost-node-daemon`. The process logs the node UUID and heartbeat failures, never the token. It exits on invalid config and handles Ctrl+C. Keep the token in a root-readable environment file or a secret manager; do not put it in shell history or service logs.
 
-The panel does not yet mark nodes offline after missed heartbeats, and the daemon has no systemd unit or runtime operations yet.
+Run `cargo run -p elynfaahost-node-daemon -- --check-runtime` to verify the local Engine is reachable. The service account needs access to the Docker socket and server data root; Docker socket access grants broad host control. The panel does not yet mark nodes offline after missed heartbeats, and no systemd unit or panel-driven server operations exist.

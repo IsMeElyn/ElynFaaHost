@@ -1,6 +1,6 @@
 # Project status
 
-**Stage:** Phase 2 — authenticated node heartbeat slice in progress (0.2.0-dev)
+**Stage:** Phase 2 — node heartbeat and Docker adapter in progress (0.2.0-dev)
 
 ## Completed
 
@@ -28,6 +28,9 @@
 - Rust format, workspace checks, tests (4 passed), and Clippy passed with one build job.
 - Code review now prevents stale concurrent credential rotations from replacing a newer credential.
 - Checkpoint `27862a6` is committed and pushed to `origin/feature/node-heartbeat`; it is not merged to `main`.
+- Added a Bollard runtime abstraction with container lifecycle methods and hardened configuration: non-root user, dropped capabilities, no-new-privileges, read-only root, per-server data/network, and memory/CPU/PID limits.
+- Added tests for runtime configuration hardening, invalid configuration, and symlink escape prevention. Workspace tests passed (3 panel, 4 daemon).
+- Runtime slice is being developed on `feature/docker-runtime`; Docker Engine is absent here, so live runtime verification is outstanding.
 
 ## Known issues / blockers
 
@@ -35,8 +38,8 @@
 - Installer currently performs diagnostics only; it does not install software or modify the host.
 - Frontend server/node/metrics/activity data remains empty preview content.
 - Node heartbeat timeout/offline detection is not implemented yet.
-- Phase 2 does not yet include runtime abstraction, Docker operations, or server lifecycle.
+- Panel-to-node command delivery, server lifecycle APIs, image policy, network cleanup, offline detection, and live Docker verification are not implemented.
 
 ## Next task
 
-Add a tested runtime abstraction and Docker adapter inside the node daemon. Keep the panel isolated from the Docker Engine and do not claim Docker readiness until tested against a real Engine.
+Finish the daemon runtime integration and lifecycle path, then validate against a real Docker Engine. Keep the panel isolated from the Docker Engine and do not claim production readiness until end-to-end verification.
