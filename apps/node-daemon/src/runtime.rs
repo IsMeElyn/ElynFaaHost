@@ -8,6 +8,7 @@ use bollard::{
     query_parameters::RemoveContainerOptionsBuilder,
     Docker, API_DEFAULT_VERSION,
 };
+use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -69,6 +70,21 @@ pub enum ContainerState {
     Dead,
     Removing,
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeCommandAction {
+    Start,
+    Stop,
+    Kill,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NodeCommand {
+    pub command_id: Uuid,
+    pub server_id: Uuid,
+    pub action: NodeCommandAction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

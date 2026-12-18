@@ -1,4 +1,6 @@
-use elynfaahost_node_daemon::runtime::{DockerRuntime, Runtime};
+use elynfaahost_node_daemon::runtime::{
+    ContainerState, DockerRuntime, NodeCommand, NodeCommandAction, Runtime,
+};
 use reqwest::{Client, StatusCode, Url};
 use serde::Serialize;
 use std::{env, net::IpAddr, time::Duration};
@@ -17,6 +19,12 @@ struct Config {
 #[derive(Serialize)]
 struct HeartbeatRequest {
     protocol_version: u16,
+}
+
+#[derive(Serialize)]
+struct CommandResultRequest<'a> {
+    succeeded: bool,
+    error: Option<&'a str>,
 }
 
 fn read_config() -> Result<Config, Box<dyn std::error::Error>> {
@@ -98,6 +106,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let endpoint = config
         .panel_url
         .join(&format!("api/v1/nodes/{}/heartbeat", config.node_id))?;
+    let commands_endpoint = config
+        .panel_url
+        .join(&format!("api/v1/nodes/{}/commands", config.node_id))?;
     let mut interval = time::interval(config.interval);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
 
@@ -107,6 +118,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = interval.tick() => {
                 if let Err(error) = send_heartbeat(&client, &endpoint, &config.token).await {
                     tracing::warn!(%error, "panel heartbeat failed");
+                    continue;
+                }
+                if let Err(error) = poll_and_run_command(&client, &commands_endpoint, &config.token).await {
+                    tracing::warn!(%error, "node command polling failed");
                 }
             }
             signal = tokio::signal::ctrl_c() => {
@@ -117,6 +132,83 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+async fn poll_and_run_command(
+    client: &Client,
+    endpoint: &Url,
+    token: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let response = client
+        .get(endpoint.clone())
+        .bearer_auth(token)
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(format!("panel returned HTTP {}", response.status()).into());
+    }
+    let commands = response.json::<Vec<NodeCommand>>().await?;
+    let Some(command) = commands.into_iter().next() else {
+        return Ok(());
+    };
+
+    let runtime = DockerRuntime::connect_from_env()?;
+    let result = run_command(&runtime, &command).await;
+    let (succeeded, error) = match result {
+        Ok(()) => (true, None),
+        Err(error) => (false, Some(error.to_string())),
+    };
+    let result_endpoint = command_result_url(endpoint, command.command_id)?;
+    let response = client
+        .post(result_endpoint)
+        .bearer_auth(token)
+        .json(&CommandResultRequest {
+            succeeded,
+            error: error.as_deref(),
+        })
+        .send()
+        .await?;
+    if response.status() != StatusCode::NO_CONTENT {
+        return Err(format!(
+            "panel returned HTTP {} for command result",
+            response.status()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn command_result_url(endpoint: &Url, command_id: Uuid) -> Result<Url, &'static str> {
+    let mut result_endpoint = endpoint.clone();
+    result_endpoint
+        .path_segments_mut()
+        .map_err(|_| "panel URL cannot accept a command result path")?
+        .push(&command_id.to_string())
+        .push("result");
+    Ok(result_endpoint)
+}
+
+async fn run_command(
+    runtime: &dyn Runtime,
+    command: &NodeCommand,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let current = runtime.inspect(command.server_id).await?;
+    match command.action {
+        NodeCommandAction::Start if current == ContainerState::Running => Ok(()),
+        NodeCommandAction::Start => runtime.start(command.server_id).await.map_err(Into::into),
+        NodeCommandAction::Stop
+            if matches!(current, ContainerState::Exited | ContainerState::Dead) =>
+        {
+            Ok(())
+        }
+        NodeCommandAction::Stop => runtime.stop(command.server_id).await.map_err(Into::into),
+        NodeCommandAction::Kill
+            if matches!(current, ContainerState::Exited | ContainerState::Dead) =>
+        {
+            Ok(())
+        }
+        NodeCommandAction::Kill => runtime.kill(command.server_id).await.map_err(Into::into),
+    }
 }
 
 async fn send_heartbeat(
@@ -141,6 +233,67 @@ async fn send_heartbeat(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockRuntime {
+        state: ContainerState,
+        starts: AtomicUsize,
+        stops: AtomicUsize,
+        kills: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Runtime for MockRuntime {
+        async fn check_engine(&self) -> Result<(), elynfaahost_node_daemon::runtime::RuntimeError> {
+            Ok(())
+        }
+
+        async fn create(
+            &self,
+            _spec: &elynfaahost_node_daemon::runtime::ContainerSpec,
+        ) -> Result<String, elynfaahost_node_daemon::runtime::RuntimeError> {
+            Ok(String::new())
+        }
+
+        async fn start(
+            &self,
+            _id: Uuid,
+        ) -> Result<(), elynfaahost_node_daemon::runtime::RuntimeError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn stop(
+            &self,
+            _id: Uuid,
+        ) -> Result<(), elynfaahost_node_daemon::runtime::RuntimeError> {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn kill(
+            &self,
+            _id: Uuid,
+        ) -> Result<(), elynfaahost_node_daemon::runtime::RuntimeError> {
+            self.kills.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn remove(
+            &self,
+            _id: Uuid,
+            _force: bool,
+        ) -> Result<(), elynfaahost_node_daemon::runtime::RuntimeError> {
+            Ok(())
+        }
+
+        async fn inspect(
+            &self,
+            _id: Uuid,
+        ) -> Result<ContainerState, elynfaahost_node_daemon::runtime::RuntimeError> {
+            Ok(self.state)
+        }
+    }
 
     #[test]
     fn only_allows_cleartext_loopback_urls() {
@@ -161,5 +314,52 @@ mod tests {
             &Url::parse("https://user:secret@panel.test").expect("valid url")
         )
         .is_err());
+    }
+
+    #[test]
+    fn command_result_url_keeps_commands_path() {
+        let endpoint = Url::parse("https://panel.example.test/api/v1/nodes/node-id/commands")
+            .expect("valid endpoint");
+        let command_id = Uuid::new_v4();
+        let result = command_result_url(&endpoint, command_id).expect("result endpoint");
+        assert_eq!(
+            result.path(),
+            format!("/api/v1/nodes/node-id/commands/{command_id}/result")
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_commands_are_safe_to_retry() {
+        let running = MockRuntime {
+            state: ContainerState::Running,
+            starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            kills: AtomicUsize::new(0),
+        };
+        let command = NodeCommand {
+            command_id: Uuid::new_v4(),
+            server_id: Uuid::new_v4(),
+            action: NodeCommandAction::Start,
+        };
+        run_command(&running, &command)
+            .await
+            .expect("starting an already running server should succeed");
+        assert_eq!(running.starts.load(Ordering::SeqCst), 0);
+
+        let exited = MockRuntime {
+            state: ContainerState::Exited,
+            starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            kills: AtomicUsize::new(0),
+        };
+        let command = NodeCommand {
+            command_id: Uuid::new_v4(),
+            server_id: Uuid::new_v4(),
+            action: NodeCommandAction::Stop,
+        };
+        run_command(&exited, &command)
+            .await
+            .expect("stopping an exited server should succeed");
+        assert_eq!(exited.stops.load(Ordering::SeqCst), 0);
     }
 }

@@ -1,7 +1,7 @@
 # Roadmap
 
 1. **Foundation:** configuration validation, migrations, health integration, verified frontend shell, and installer diagnostics.
-2. **Runtime:** node heartbeat/registration and a hardened Docker adapter are implemented in part; panel-driven command delivery, offline detection, and live Engine verification remain.
+2. **Runtime:** node heartbeat/registration, a hardened Docker adapter, and authenticated start/stop/kill dispatch are implemented in part; server creation, offline detection, and live Engine verification remain.
 3. **Server management:** server lifecycle and live console.
 4. **Files and monitoring:** isolated file operations, metrics, and event streaming.
 5. **Security:** authentication, permissions, node credentials, audit trail.

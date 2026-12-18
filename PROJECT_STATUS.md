@@ -29,8 +29,10 @@
 - Code review now prevents stale concurrent credential rotations from replacing a newer credential.
 - Checkpoint `27862a6` is committed and pushed to `origin/feature/node-heartbeat`; it is not merged to `main`.
 - Added a Bollard runtime abstraction with container lifecycle methods and hardened configuration: non-root user, dropped capabilities, no-new-privileges, read-only root, per-server data/network, and memory/CPU/PID limits.
-- Added tests for runtime configuration hardening, invalid configuration, and symlink escape prevention. Workspace tests passed (3 panel, 4 daemon).
+- Added tests for runtime configuration hardening, invalid configuration, symlink escape prevention, and safe command retries. Workspace tests passed (4 panel, 5 daemon).
 - Runtime slice is being developed on `feature/docker-runtime`; Docker Engine is absent here, so live runtime verification is outstanding.
+- Added a bootstrap-protected command enqueue API and per-node authenticated polling/result routes with 60-second leases. The daemon executes idempotent start/stop/kill commands and reports sanitized outcomes.
+- Added panel tests for command authorization, lease polling, acknowledgment, and duplicate-result rejection.
 
 ## Known issues / blockers
 
@@ -38,8 +40,8 @@
 - Installer currently performs diagnostics only; it does not install software or modify the host.
 - Frontend server/node/metrics/activity data remains empty preview content.
 - Node heartbeat timeout/offline detection is not implemented yet.
-- Panel-to-node command delivery, server lifecycle APIs, image policy, network cleanup, offline detection, and live Docker verification are not implemented.
+- Server creation/listing APIs, image policy, network cleanup, offline detection, and live Docker verification are not implemented. Lifecycle dispatch currently targets an existing managed container UUID.
 
 ## Next task
 
-Finish the daemon runtime integration and lifecycle path, then validate against a real Docker Engine. Keep the panel isolated from the Docker Engine and do not claim production readiness until end-to-end verification.
+Add server creation/listing and validate lifecycle end to end against a real Docker Engine. Keep the panel isolated from the Docker Engine and do not claim production readiness until end-to-end verification.

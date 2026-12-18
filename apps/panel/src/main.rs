@@ -36,6 +36,48 @@ struct HeartbeatRequest {
     protocol_version: u16,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum NodeCommandAction {
+    Start,
+    Stop,
+    Kill,
+}
+
+impl NodeCommandAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Kill => "kill",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct QueueCommandRequest {
+    server_id: Uuid,
+    action: NodeCommandAction,
+}
+
+#[derive(Serialize)]
+struct CommandResponse {
+    command_id: Uuid,
+}
+
+#[derive(Serialize)]
+struct NodeCommand {
+    command_id: Uuid,
+    server_id: Uuid,
+    action: NodeCommandAction,
+}
+
+#[derive(Deserialize)]
+struct CommandResultRequest {
+    succeeded: bool,
+    error: Option<String>,
+}
+
 #[derive(Serialize)]
 struct NodeCredentialResponse {
     node_id: Uuid,
@@ -118,6 +160,14 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/nodes", get(list_nodes).post(register_node))
         .route("/api/v1/nodes/:node_id/heartbeat", post(receive_heartbeat))
+        .route(
+            "/api/v1/nodes/:node_id/commands",
+            get(poll_node_command).post(queue_node_command),
+        )
+        .route(
+            "/api/v1/nodes/:node_id/commands/:command_id/result",
+            post(report_node_command_result),
+        )
         .route(
             "/api/v1/nodes/:node_id/credentials",
             post(rotate_node_credential).delete(revoke_node_credential),
@@ -236,6 +286,137 @@ async fn receive_heartbeat(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn queue_node_command(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<QueueCommandRequest>,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    let node_id =
+        Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
+    let active = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM nodes WHERE id = ? AND revoked_at IS NULL AND credential_hash IS NOT NULL",
+    )
+    .bind(node_id.to_string())
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not check node"))?;
+    if active != 1 {
+        return Err(ApiError(StatusCode::NOT_FOUND, "active node not found"));
+    }
+    let command_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO node_commands (id, node_id, server_id, action) VALUES (?, ?, ?, ?)")
+        .bind(command_id.to_string())
+        .bind(node_id.to_string())
+        .bind(request.server_id.to_string())
+        .bind(request.action.as_str())
+        .execute(&state.pool)
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not queue command"))?;
+    Ok((StatusCode::ACCEPTED, Json(CommandResponse { command_id })))
+}
+
+async fn poll_node_command(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<NodeCommand>>, ApiError> {
+    let node_id =
+        Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
+    authorize_node(&state.pool, &headers, node_id).await?;
+    let row = sqlx::query_as::<_, (String, String, String)>(
+        "UPDATE node_commands SET status = 'processing', claimed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = (SELECT id FROM node_commands WHERE node_id = ? AND (status = 'queued' OR (status = 'processing' AND claimed_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-60 seconds'))) ORDER BY created_at, id LIMIT 1) RETURNING id, server_id, action",
+    )
+    .bind(node_id.to_string())
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read command queue"))?;
+    let commands = row
+        .and_then(|(id, server_id, action)| {
+            Some(NodeCommand {
+                command_id: Uuid::parse_str(&id).ok()?,
+                server_id: Uuid::parse_str(&server_id).ok()?,
+                action: match action.as_str() {
+                    "start" => NodeCommandAction::Start,
+                    "stop" => NodeCommandAction::Stop,
+                    "kill" => NodeCommandAction::Kill,
+                    _ => return None,
+                },
+            })
+        })
+        .into_iter()
+        .collect();
+    Ok(Json(commands))
+}
+
+async fn report_node_command_result(
+    State(state): State<AppState>,
+    Path((node_id, command_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(request): Json<CommandResultRequest>,
+) -> Result<StatusCode, ApiError> {
+    let node_id =
+        Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
+    let command_id = Uuid::parse_str(&command_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "command not found"))?;
+    authorize_node(&state.pool, &headers, node_id).await?;
+    let error = request
+        .error
+        .map(|message| message.chars().take(512).collect::<String>());
+    let status = if request.succeeded {
+        "succeeded"
+    } else {
+        "failed"
+    };
+    let result = sqlx::query(
+        "UPDATE node_commands SET status = ?, error = ?, completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), claimed_at = NULL WHERE id = ? AND node_id = ? AND status = 'processing'",
+    )
+    .bind(status)
+    .bind(error)
+    .bind(command_id.to_string())
+    .bind(node_id.to_string())
+    .execute(&state.pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not save command result"))?;
+    if result.rows_affected() != 1 {
+        return Err(ApiError(StatusCode::CONFLICT, "command is not pending"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn authorize_node(
+    pool: &SqlitePool,
+    headers: &HeaderMap,
+    node_id: Uuid,
+) -> Result<(), ApiError> {
+    let token = bearer_token(headers).ok_or(ApiError(
+        StatusCode::UNAUTHORIZED,
+        "invalid node credentials",
+    ))?;
+    let credential_hash = token_hash(token);
+    let active = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM nodes WHERE id = ? AND credential_hash = ? AND revoked_at IS NULL",
+    )
+    .bind(node_id.to_string())
+    .bind(credential_hash.as_slice())
+    .fetch_one(pool)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not authenticate node",
+        )
+    })?;
+    if active != 1 {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "invalid node credentials",
+        ));
+    }
+    Ok(())
+}
+
 async fn rotate_node_credential(
     State(state): State<AppState>,
     Path(node_id): Path<String>,
@@ -311,6 +492,13 @@ async fn revoke_node_credential(
     if result.rows_affected() != 1 {
         return Err(ApiError(StatusCode::NOT_FOUND, "active node not found"));
     }
+    sqlx::query(
+        "UPDATE node_commands SET status = 'failed', error = 'node revoked', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), claimed_at = NULL WHERE node_id = ? AND status IN ('queued', 'processing')",
+    )
+    .bind(node_id.to_string())
+    .execute(&state.pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not cancel node commands"))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -539,5 +727,99 @@ mod tests {
             .await
             .expect("router should respond");
         assert_eq!(revoked_heartbeat.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn node_commands_are_authenticated_leased_and_acknowledged() {
+        let app = test_app().await;
+        let bootstrap = "bootstrap-secret-012345678901234567890";
+        let created = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/nodes",
+                Some(bootstrap),
+                Some(r#"{"name":"node-command-test"}"#),
+            ))
+            .await
+            .expect("router should respond");
+        let node = response_json(created).await;
+        let node_id = node["node_id"].as_str().expect("node id");
+        let token = node["token"].as_str().expect("node token");
+        let server_id = Uuid::new_v4();
+        let commands_uri = format!("/api/v1/nodes/{node_id}/commands");
+
+        let queued = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &commands_uri,
+                Some(bootstrap),
+                Some(&format!(
+                    r#"{{"server_id":"{server_id}","action":"start"}}"#
+                )),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(queued.status(), StatusCode::ACCEPTED);
+        let command_id = response_json(queued).await["command_id"]
+            .as_str()
+            .expect("command id")
+            .to_owned();
+
+        let unauthorized = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                &commands_uri,
+                Some("wrong-node-token"),
+                None,
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let poll = app
+            .clone()
+            .oneshot(request("GET", &commands_uri, Some(token), None))
+            .await
+            .expect("router should respond");
+        assert_eq!(poll.status(), StatusCode::OK);
+        let commands = response_json(poll).await;
+        assert_eq!(commands.as_array().expect("command list").len(), 1);
+        assert_eq!(commands[0]["command_id"], command_id);
+        assert_eq!(commands[0]["server_id"], server_id.to_string());
+        assert_eq!(commands[0]["action"], "start");
+
+        let result_uri = format!("{commands_uri}/{command_id}/result");
+        let reported = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &result_uri,
+                Some(token),
+                Some(r#"{"succeeded":true}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(reported.status(), StatusCode::NO_CONTENT);
+
+        let empty_poll = app
+            .clone()
+            .oneshot(request("GET", &commands_uri, Some(token), None))
+            .await
+            .expect("router should respond");
+        assert_eq!(response_json(empty_poll).await, serde_json::json!([]));
+
+        let duplicate_result = app
+            .oneshot(request(
+                "POST",
+                &result_uri,
+                Some(token),
+                Some(r#"{"succeeded":true}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(duplicate_result.status(), StatusCode::CONFLICT);
     }
 }
