@@ -1,6 +1,6 @@
 # Project status
 
-**Stage:** Phase 1 — foundation verified (0.1.0-dev)
+**Stage:** Phase 2 — authenticated node heartbeat slice in progress (0.2.0-dev)
 
 ## Completed
 
@@ -17,13 +17,25 @@
 - Lockfiles are present for reproducible Rust and frontend dependencies.
 - Phase 1 foundation and verification changes are committed and pushed to `origin/main`.
 
+## Phase 2 progress
+
+- Added SQLx migration for node records and hashed credentials.
+- Implemented bootstrap-secret-protected node provisioning, listing, credential rotation, and revocation.
+- Added per-node bearer authentication for versioned heartbeat requests.
+- Added a daemon client that requires HTTPS for remote panels and sends periodic heartbeats.
+- Added SQLx integration tests for health, provisioning disablement, registration, heartbeat, rotation, and revocation; daemon tests verify loopback-only cleartext policy.
+- Verified panel and daemon together against a temporary SQLite database; the panel recorded the node as online.
+- Rust format, workspace checks, tests (4 passed), and Clippy passed with one build job.
+- Code review now prevents stale concurrent credential rotations from replacing a newer credential.
+
 ## Known issues / blockers
 
 - Rustup is installed under `~/.cargo/bin`, which is not in this agent shell's `PATH`; commands work when that directory is prepended.
 - Installer currently performs diagnostics only; it does not install software or modify the host.
 - Frontend server/node/metrics/activity data remains empty preview content.
-- No migrations or application tables exist yet.
+- Node heartbeat timeout/offline detection is not implemented yet.
+- Phase 2 does not yet include runtime abstraction, Docker operations, or server lifecycle.
 
 ## Next task
 
-Begin Phase 2 design with the authenticated panel-to-node protocol and node daemon skeleton, after agreeing on protocol and credential lifecycle from the architecture requirements. Keep Docker access in the node daemon only.
+Add a tested runtime abstraction and Docker adapter inside the node daemon. Keep the panel isolated from the Docker Engine and do not claim Docker readiness until tested against a real Engine.

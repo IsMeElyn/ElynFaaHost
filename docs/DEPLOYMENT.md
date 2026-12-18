@@ -1,3 +1,3 @@
 # Deployment
 
-Production deployment is not supported yet. The panel has no authentication, TLS termination, systemd unit, or node communication. Keep it bound to loopback until those controls are implemented.
+Production deployment is not supported yet. The panel has no user authentication/RBAC, TLS termination, or systemd unit. A node heartbeat client exists, but it does not provide lifecycle management or offline detection. Keep the panel bound to loopback unless placed behind TLS and strict network controls.

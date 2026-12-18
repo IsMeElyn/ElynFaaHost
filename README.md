@@ -4,13 +4,13 @@ ElynFaaHost is a lightweight game server management platform. Its first mileston
 
 ## Development status
 
-This repository is at the Phase 1 foundation stage. See [PROJECT_STATUS.md](PROJECT_STATUS.md), [HANDOVER.md](HANDOVER.md), and [docs/README.md](docs/README.md) before continuing.
+This repository is in Phase 2. See [PROJECT_STATUS.md](PROJECT_STATUS.md), [HANDOVER.md](HANDOVER.md), and [docs/README.md](docs/README.md) before continuing.
 
 ## Development
 
-Prerequisites: stable Rust with Cargo, and Node.js with npm. Run the panel with `cargo run -p elynfaahost-panel`; run the frontend from `frontend/` with `npm install` followed by `npm run dev`. The frontend currently provides the visual shell; API integration is a later milestone.
+Prerequisites: stable Rust with Cargo, and Node.js with npm. Run the panel with `cargo run -p elynfaahost-panel`; run the frontend from `frontend/` with `npm install` followed by `npm run dev`. Run the node heartbeat daemon with `cargo run -p elynfaahost-node-daemon` after configuring node credentials.
 
-The backend reads `ELYNS_HOST`, `ELYNS_PORT`, and `ELYNS_DATABASE_URL` (defaults: `127.0.0.1`, `8080`, and `sqlite://data/elynfaahost.db?mode=rwc`). See [configuration](docs/CONFIGURATION.md).
+The panel reads `ELYNS_HOST`, `ELYNS_PORT`, `ELYNS_DATABASE_URL`, and optional `ELYNS_BOOTSTRAP_TOKEN` (defaults: `127.0.0.1`, `8080`, and `sqlite://data/elynfaahost.db?mode=rwc`). See [configuration](docs/CONFIGURATION.md) and [node setup](docs/NODE_SETUP.md).
 
 ## Installer
 

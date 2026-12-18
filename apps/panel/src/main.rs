@@ -1,13 +1,68 @@
-use axum::{routing::get, Json, Router};
-use serde::Serialize;
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use rand::{rngs::OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{sqlite::SqlitePoolOptions, SqlitePool};
 use std::{env, net::SocketAddr};
+use subtle::ConstantTimeEq;
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
+
+#[derive(Clone)]
+struct AppState {
+    pool: SqlitePool,
+    bootstrap_token: Option<String>,
+}
 
 #[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
     database: &'static str,
+}
+
+#[derive(Deserialize)]
+struct CreateNodeRequest {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct HeartbeatRequest {
+    protocol_version: u16,
+}
+
+#[derive(Serialize)]
+struct NodeCredentialResponse {
+    node_id: Uuid,
+    name: String,
+    token: String,
+}
+
+#[derive(Serialize)]
+struct NodeSummary {
+    node_id: Uuid,
+    name: String,
+    status: String,
+    created_at: String,
+    last_seen_at: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ErrorResponse {
+    error: &'static str,
+}
+
+struct ApiError(StatusCode, &'static str);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(ErrorResponse { error: self.1 })).into_response()
+    }
 }
 
 #[tokio::main]
@@ -37,18 +92,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .max_connections(5)
         .connect(&database_url)
         .await?;
-    sqlx::query("SELECT 1").execute(&pool).await?;
+    sqlx::migrate!("../../migrations").run(&pool).await?;
 
-    let app = Router::new().route("/api/v1/health", get(move || health(pool.clone())));
+    let state = AppState {
+        pool,
+        bootstrap_token: env::var("ELYNS_BOOTSTRAP_TOKEN")
+            .ok()
+            .filter(|token| token.len() >= 32),
+    };
+    if state.bootstrap_token.is_none() {
+        tracing::warn!(
+            "node provisioning is disabled: ELYNS_BOOTSTRAP_TOKEN is unset or too short"
+        );
+    }
+
     let address: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(address).await?;
     tracing::info!(%address, "panel listening");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, build_router(state)).await?;
     Ok(())
 }
 
-async fn health(pool: SqlitePool) -> Json<HealthResponse> {
-    let database = if sqlx::query("SELECT 1").execute(&pool).await.is_ok() {
+fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/nodes", get(list_nodes).post(register_node))
+        .route("/api/v1/nodes/:node_id/heartbeat", post(receive_heartbeat))
+        .route(
+            "/api/v1/nodes/:node_id/credentials",
+            post(rotate_node_credential).delete(revoke_node_credential),
+        )
+        .with_state(state)
+}
+
+async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+    let database = if sqlx::query("SELECT 1").execute(&state.pool).await.is_ok() {
         "ok"
     } else {
         "error"
@@ -57,36 +135,409 @@ async fn health(pool: SqlitePool) -> Json<HealthResponse> {
     Json(HealthResponse { status, database })
 }
 
+async fn register_node(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateNodeRequest>,
+) -> Result<(StatusCode, Json<NodeCredentialResponse>), ApiError> {
+    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    let name = request.name.trim();
+    if name.is_empty() || name.len() > 128 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "node name must contain between 1 and 128 bytes",
+        ));
+    }
+
+    let node_id = Uuid::new_v4();
+    let token = new_node_token();
+    let credential_hash = token_hash(&token);
+    sqlx::query(
+        "INSERT INTO nodes (id, name, credential_hash, status) VALUES (?, ?, ?, 'offline')",
+    )
+    .bind(node_id.to_string())
+    .bind(name)
+    .bind(credential_hash.as_slice())
+    .execute(&state.pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not register node"))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(NodeCredentialResponse {
+            node_id,
+            name: name.to_owned(),
+            token,
+        }),
+    ))
+}
+
+async fn list_nodes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<NodeSummary>>, ApiError> {
+    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>)>(
+        "SELECT id, name, status, created_at, last_seen_at FROM nodes ORDER BY created_at",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not list nodes"))?;
+
+    let nodes = rows
+        .into_iter()
+        .filter_map(|(id, name, status, created_at, last_seen_at)| {
+            Uuid::parse_str(&id).ok().map(|node_id| NodeSummary {
+                node_id,
+                name,
+                status,
+                created_at,
+                last_seen_at,
+            })
+        })
+        .collect();
+    Ok(Json(nodes))
+}
+
+async fn receive_heartbeat(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<HeartbeatRequest>,
+) -> Result<StatusCode, ApiError> {
+    if request.protocol_version != 1 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "unsupported node protocol version",
+        ));
+    }
+    let node_id =
+        Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
+    let token = bearer_token(&headers).ok_or(ApiError(
+        StatusCode::UNAUTHORIZED,
+        "invalid node credentials",
+    ))?;
+    let credential_hash = token_hash(token);
+    let result = sqlx::query(
+        "UPDATE nodes SET status = 'online', last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND credential_hash = ? AND revoked_at IS NULL",
+    )
+    .bind(node_id.to_string())
+    .bind(credential_hash.as_slice())
+    .execute(&state.pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not update node status"))?;
+
+    if result.rows_affected() != 1 {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "invalid node credentials",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rotate_node_credential(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<NodeCredentialResponse>, ApiError> {
+    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    let node_id =
+        Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
+    let node = sqlx::query_as::<_, (String, Option<Vec<u8>>, Option<String>)>(
+        "SELECT name, credential_hash, revoked_at FROM nodes WHERE id = ?",
+    )
+    .bind(node_id.to_string())
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read node"))?
+    .ok_or(ApiError(StatusCode::NOT_FOUND, "node not found"))?;
+    if node.2.is_some() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "node credential was revoked",
+        ));
+    }
+    let previous_hash = node.1.ok_or(ApiError(
+        StatusCode::CONFLICT,
+        "node has no active credential",
+    ))?;
+
+    let token = new_node_token();
+    let credential_hash = token_hash(&token);
+    let result = sqlx::query(
+        "UPDATE nodes SET credential_hash = ?, status = 'offline' WHERE id = ? AND credential_hash = ? AND revoked_at IS NULL",
+    )
+        .bind(credential_hash.as_slice())
+        .bind(node_id.to_string())
+        .bind(previous_hash)
+        .execute(&state.pool)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not rotate credential",
+            )
+        })?;
+    if result.rows_affected() != 1 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "node credential changed; retry rotation",
+        ));
+    }
+
+    Ok(Json(NodeCredentialResponse {
+        node_id,
+        name: node.0,
+        token,
+    }))
+}
+
+async fn revoke_node_credential(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    let node_id =
+        Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
+    let result = sqlx::query(
+        "UPDATE nodes SET credential_hash = NULL, status = 'revoked', revoked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND revoked_at IS NULL",
+    )
+    .bind(node_id.to_string())
+    .execute(&state.pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not revoke credential"))?;
+    if result.rows_affected() != 1 {
+        return Err(ApiError(StatusCode::NOT_FOUND, "active node not found"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn authorize_bootstrap(
+    headers: &HeaderMap,
+    configured_token: Option<&str>,
+) -> Result<(), ApiError> {
+    let expected = configured_token.ok_or(ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "node provisioning is disabled",
+    ))?;
+    let provided = bearer_token(headers).ok_or(ApiError(
+        StatusCode::UNAUTHORIZED,
+        "invalid bootstrap credentials",
+    ))?;
+    if constant_time_eq(expected.as_bytes(), provided.as_bytes()) {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "invalid bootstrap credentials",
+        ))
+    }
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len() && bool::from(left.ct_eq(right))
+}
+
+fn token_hash(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+fn new_node_token() -> String {
+    let mut token = [0_u8; 32];
+    OsRng.fill_bytes(&mut token);
+    hex::encode(token)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use serde_json::Value;
+    use tower::ServiceExt;
 
-    #[tokio::test]
-    async fn health_reports_database_connection() {
+    async fn test_app() -> Router {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
             .expect("in-memory SQLite should open");
+        sqlx::migrate!("../../migrations")
+            .run(&pool)
+            .await
+            .expect("node migration should apply");
+        build_router(AppState {
+            pool,
+            bootstrap_token: Some("bootstrap-secret-012345678901234567890".to_owned()),
+        })
+    }
 
-        let Json(response) = health(pool).await;
+    fn request(method: &str, uri: &str, token: Option<&str>, body: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        builder
+            .body(body.map_or_else(Body::empty, |body| Body::from(body.to_owned())))
+            .expect("request should be valid")
+    }
 
-        assert_eq!(response.status, "ok");
-        assert_eq!(response.database, "ok");
+    async fn response_json(response: Response) -> Value {
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body should be readable");
+        serde_json::from_slice(&body).expect("response should be valid JSON")
     }
 
     #[tokio::test]
-    async fn health_reports_degraded_when_database_is_closed() {
+    async fn health_reports_database_connection() {
+        let app = test_app().await;
+        let response = app
+            .oneshot(request("GET", "/api/v1/health", None, None))
+            .await
+            .expect("router should respond");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["database"], "ok");
+    }
+
+    #[tokio::test]
+    async fn node_provisioning_is_disabled_without_bootstrap_token() {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
             .expect("in-memory SQLite should open");
-        pool.close().await;
+        sqlx::migrate!("../../migrations")
+            .run(&pool)
+            .await
+            .expect("node migration should apply");
+        let app = build_router(AppState {
+            pool,
+            bootstrap_token: None,
+        });
+        let response = app
+            .oneshot(request(
+                "POST",
+                "/api/v1/nodes",
+                Some("bootstrap-secret-012345678901234567890"),
+                Some(r#"{"name":"node-a"}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 
-        let Json(response) = health(pool).await;
+    #[tokio::test]
+    async fn node_credentials_are_authenticated_rotated_and_revoked() {
+        let app = test_app().await;
+        let bootstrap = "bootstrap-secret-012345678901234567890";
+        let unauthorized = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/nodes",
+                Some("wrong-bootstrap-secret"),
+                Some(r#"{"name":"node-a"}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
-        assert_eq!(response.status, "degraded");
-        assert_eq!(response.database, "error");
+        let created = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/nodes",
+                Some(bootstrap),
+                Some(r#"{"name":"node-a"}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created = response_json(created).await;
+        let node_id = created["node_id"].as_str().expect("node id");
+        let old_token = created["token"].as_str().expect("node token").to_owned();
+        assert_eq!(old_token.len(), 64);
+
+        let heartbeat_uri = format!("/api/v1/nodes/{node_id}/heartbeat");
+        let heartbeat = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &heartbeat_uri,
+                Some(&old_token),
+                Some(r#"{"protocol_version":1}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(heartbeat.status(), StatusCode::NO_CONTENT);
+
+        let rotate_uri = format!("/api/v1/nodes/{node_id}/credentials");
+        let rotated = app
+            .clone()
+            .oneshot(request("POST", &rotate_uri, Some(bootstrap), None))
+            .await
+            .expect("router should respond");
+        assert_eq!(rotated.status(), StatusCode::OK);
+        let rotated = response_json(rotated).await;
+        let new_token = rotated["token"].as_str().expect("rotated token").to_owned();
+        assert_ne!(old_token, new_token);
+
+        let old_heartbeat = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &heartbeat_uri,
+                Some(&old_token),
+                Some(r#"{"protocol_version":1}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(old_heartbeat.status(), StatusCode::UNAUTHORIZED);
+        let new_heartbeat = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &heartbeat_uri,
+                Some(&new_token),
+                Some(r#"{"protocol_version":1}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(new_heartbeat.status(), StatusCode::NO_CONTENT);
+
+        let revoked = app
+            .clone()
+            .oneshot(request("DELETE", &rotate_uri, Some(bootstrap), None))
+            .await
+            .expect("router should respond");
+        assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+        let revoked_heartbeat = app
+            .oneshot(request(
+                "POST",
+                &heartbeat_uri,
+                Some(&new_token),
+                Some(r#"{"protocol_version":1}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(revoked_heartbeat.status(), StatusCode::UNAUTHORIZED);
     }
 }

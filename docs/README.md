@@ -1,6 +1,6 @@
 # Documentation
 
-This documentation describes the current Phase 1 foundation and marks future capabilities as planned. The full product requirements are kept in [PROJECT_SPECIFICATION.md](PROJECT_SPECIFICATION.md).
+This documentation describes the current Phase 2 node heartbeat slice and marks future capabilities as planned. The full product requirements are kept in [PROJECT_SPECIFICATION.md](PROJECT_SPECIFICATION.md).
 
 - [Installation](INSTALLATION.md) and [quickstart](QUICKSTART.md)
 - [Architecture](ARCHITECTURE.md), [development](DEVELOPMENT.md), and [configuration](CONFIGURATION.md)
