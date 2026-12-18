@@ -2,8 +2,13 @@ use elynfaahost_node_daemon::runtime::{
     ContainerState, DockerRuntime, NodeCommand, NodeCommandAction, Runtime,
 };
 use reqwest::{Client, StatusCode, Url};
-use serde::Serialize;
-use std::{env, net::IpAddr, time::Duration};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    env,
+    net::IpAddr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::time;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -25,6 +30,22 @@ struct HeartbeatRequest {
 struct CommandResultRequest<'a> {
     succeeded: bool,
     error: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct ConsoleServer {
+    server_id: Uuid,
+}
+
+#[derive(Serialize)]
+struct ConsoleBatch {
+    lines: Vec<ConsoleLine>,
+}
+
+#[derive(Serialize)]
+struct ConsoleLine {
+    stream: String,
+    line: String,
 }
 
 fn read_config() -> Result<Config, Box<dyn std::error::Error>> {
@@ -109,6 +130,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let commands_endpoint = config
         .panel_url
         .join(&format!("api/v1/nodes/{}/commands", config.node_id))?;
+    let console_servers_endpoint = config
+        .panel_url
+        .join(&format!("api/v1/nodes/{}/console/servers", config.node_id))?;
+    let mut console_interval = time::interval(Duration::from_secs(2));
+    console_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    let mut seen_console_lines: HashMap<Uuid, Vec<String>> = HashMap::new();
     let mut interval = time::interval(config.interval);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
 
@@ -124,11 +151,83 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tracing::warn!(%error, "node command polling failed");
                 }
             }
+            _ = console_interval.tick() => {
+                if let Err(error) = poll_console_logs(&client, &config.panel_url, &console_servers_endpoint, &config.token, config.node_id, &mut seen_console_lines).await {
+                    tracing::debug!(%error, "console log poll failed");
+                }
+            }
             signal = tokio::signal::ctrl_c() => {
                 signal?;
                 tracing::info!("node daemon shutting down");
                 break;
             }
+        }
+    }
+    Ok(())
+}
+
+async fn poll_console_logs(
+    client: &Client,
+    panel_url: &Url,
+    servers_endpoint: &Url,
+    token: &str,
+    node_id: Uuid,
+    seen: &mut HashMap<Uuid, Vec<String>>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let response = client
+        .get(servers_endpoint.clone())
+        .bearer_auth(token)
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "panel returned HTTP {} for console server list",
+            response.status()
+        )
+        .into());
+    }
+    let servers = response.json::<Vec<ConsoleServer>>().await?;
+    let runtime = DockerRuntime::connect_from_env()?;
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_secs()
+        .saturating_sub(5)
+        .min(i32::MAX as u64) as i32;
+    for server in servers {
+        let logs = match runtime.console_logs(server.server_id, since).await {
+            Ok(lines) => lines,
+            Err(error) => {
+                tracing::debug!(server_id = %server.server_id, %error, "could not read server console");
+                continue;
+            }
+        };
+        let recent = seen.entry(server.server_id).or_default();
+        let mut fresh = Vec::new();
+        for (stream, line) in logs {
+            if recent.contains(&line) {
+                continue;
+            }
+            recent.push(line.clone());
+            if recent.len() > 128 {
+                recent.remove(0);
+            }
+            fresh.push(ConsoleLine { stream, line });
+        }
+        if fresh.is_empty() {
+            continue;
+        }
+        let endpoint = panel_url.join(&format!(
+            "api/v1/nodes/{node_id}/servers/{}/console",
+            server.server_id
+        ))?;
+        let result = client
+            .post(endpoint)
+            .bearer_auth(token)
+            .json(&ConsoleBatch { lines: fresh })
+            .send()
+            .await?;
+        if !result.status().is_success() {
+            return Err(format!("panel returned HTTP {} for console logs", result.status()).into());
         }
     }
     Ok(())
@@ -209,6 +308,55 @@ async fn run_command(
                     "create command server ID does not match its specification",
                 )
                 .into());
+            }
+            runtime.create(spec).await?;
+            Ok(())
+        }
+        NodeCommandAction::SendInput => {
+            if current != ContainerState::Running {
+                return Err(
+                    elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
+                        "server is not running",
+                    )
+                    .into(),
+                );
+            }
+            let input = command.input.as_deref().ok_or(
+                elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                    "console input command is empty",
+                ),
+            )?;
+            if input.is_empty() || input.len() > 1024 || input.chars().any(char::is_control) {
+                return Err(elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                    "console input command is invalid",
+                )
+                .into());
+            }
+            runtime.send_input(command.server_id, input).await?;
+            Ok(())
+        }
+        NodeCommandAction::Reconfigure => {
+            let spec = command.spec.as_ref().ok_or(
+                elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                    "reconfigure command is missing its specification",
+                ),
+            )?;
+            if spec.id != command.server_id {
+                return Err(elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                    "reconfigure command server ID does not match its specification",
+                )
+                .into());
+            }
+            if current == ContainerState::Running {
+                return Err(
+                    elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
+                        "cannot reconfigure a running server",
+                    )
+                    .into(),
+                );
+            }
+            if !matches!(current, ContainerState::Unknown) {
+                runtime.remove(command.server_id, false).await?;
             }
             runtime.create(spec).await?;
             Ok(())
@@ -320,6 +468,14 @@ mod tests {
         ) -> Result<ContainerState, elynfaahost_node_daemon::runtime::RuntimeError> {
             Ok(self.state)
         }
+
+        async fn send_input(
+            &self,
+            _id: Uuid,
+            _input: &str,
+        ) -> Result<(), elynfaahost_node_daemon::runtime::RuntimeError> {
+            Ok(())
+        }
     }
 
     #[test]
@@ -369,6 +525,7 @@ mod tests {
             server_id: Uuid::new_v4(),
             action: NodeCommandAction::Start,
             spec: None,
+            input: None,
         };
         run_command(&running, &command)
             .await
@@ -387,6 +544,7 @@ mod tests {
             server_id: Uuid::new_v4(),
             action: NodeCommandAction::Stop,
             spec: None,
+            input: None,
         };
         run_command(&exited, &command)
             .await
@@ -415,6 +573,7 @@ mod tests {
                 environment: Default::default(),
                 ports: vec![],
             }),
+            input: None,
         };
         run_command(&create_runtime, &create_command)
             .await

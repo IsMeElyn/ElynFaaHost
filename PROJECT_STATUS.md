@@ -1,6 +1,6 @@
 # Project status
 
-**Stage:** Phase 3 — server management in progress (0.3.0-dev)
+**Stage:** Phase 3 complete; Phase 4 starting (0.4.0-dev)
 
 ## Completed
 
@@ -35,16 +35,21 @@
 - Added a server database model tied to nodes, operator-protected create/list/detail APIs, server startup/resource configuration, and queued creation on an online node.
 - Added guarded start/stop/restart/kill API transitions; node results update server state transactionally and stale command results cannot replace newer state.
 - Replaced the static dashboard with operator views for node registration, one-time node credentials, server creation/list/detail, resource and startup details, and lifecycle controls.
-- Phase 3 live console, editable configuration after creation, delete/reinstall, and customer accounts/ownership remain outstanding.
+- Added offline-only server configuration updates through an authenticated API and UI. Updates queue a `reconfigure` command; the node removes and recreates the container while retaining the server data directory. Migration `0005` extends the command action constraint.
+- Added live stdout/stderr forwarding: the node polls running Docker logs every two seconds, sends bounded authenticated batches to the panel, and the panel streams them over a one-use-ticket WebSocket. The UI supports connection state, search, pause auto-scroll, clear, and reconnect; output remains in memory only.
+- Added one-line server console input through the node command queue, restricted to running servers and printable commands up to 1024 bytes. New containers keep stdin open; the UI reports queued commands.
+- Phase 3 implementation is complete for create/list/detail, lifecycle, startup/resource configuration, and live console. Docker Engine integration could not be exercised here.
+- Phase 4 is queued to start with secure node-side file operations; host/container metrics remain outstanding.
 
 ## Known issues / blockers
 
 - Rustup is installed under `~/.cargo/bin`, which is not in this agent shell's `PATH`; commands work when that directory is prepended.
 - Installer currently performs diagnostics only; it does not install software or modify the host.
 - Frontend server/node/metrics/activity data remains empty preview content.
-- Live console, post-creation configuration editing, deletion/reinstall, file access, monitoring, and customer accounts/ownership are not implemented yet.
+- File access, monitoring, deletion/reinstall, and customer accounts/ownership are not implemented yet.
 - Docker Engine create/start/stop/restart/kill has not been exercised against a live Engine in this environment.
+- Docker Engine reconfiguration has not been exercised against a live Engine. If recreation fails after removing the old container, the persistent server directory remains, and the panel marks the server `error` for recovery.
 
 ## Next task
 
-Continue Phase 3 with live console streaming and safe post-creation configuration updates. Then verify create/start/stop/restart/kill against a configured Docker Engine.
+Phase 4 first task: implement node-side safe file listing and text read/write constrained to each server data directory, then connect the panel UI. Follow with resource collection and monitoring graphs. Later backlog: delete/reinstall and customer accounts/ownership. Verify runtime paths against a configured Docker Engine when available.

@@ -5,7 +5,9 @@ use bollard::{
         MountBindOptionsPropagationEnum, MountType, NetworkCreateRequest, PortBinding,
         RestartPolicy, RestartPolicyNameEnum,
     },
-    query_parameters::RemoveContainerOptionsBuilder,
+    query_parameters::{
+        AttachContainerOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
+    },
     Docker, API_DEFAULT_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -77,6 +79,8 @@ pub enum ContainerState {
 #[serde(rename_all = "snake_case")]
 pub enum NodeCommandAction {
     Create,
+    Reconfigure,
+    SendInput,
     Start,
     Stop,
     Restart,
@@ -89,6 +93,7 @@ pub struct NodeCommand {
     pub server_id: Uuid,
     pub action: NodeCommandAction,
     pub spec: Option<ContainerSpec>,
+    pub input: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +136,7 @@ pub trait Runtime: Send + Sync {
     async fn kill(&self, id: Uuid) -> Result<(), RuntimeError>;
     async fn remove(&self, id: Uuid, force: bool) -> Result<(), RuntimeError>;
     async fn inspect(&self, id: Uuid) -> Result<ContainerState, RuntimeError>;
+    async fn send_input(&self, id: Uuid, input: &str) -> Result<(), RuntimeError>;
 }
 
 pub struct DockerRuntime {
@@ -169,6 +175,71 @@ impl DockerRuntime {
             server_root,
             container_user,
         })
+    }
+
+    pub async fn console_logs(
+        &self,
+        id: Uuid,
+        since: i32,
+    ) -> Result<Vec<(String, String)>, RuntimeError> {
+        use futures_util::StreamExt;
+        let options = LogsOptionsBuilder::default()
+            .follow(false)
+            .stdout(true)
+            .stderr(true)
+            .since(since)
+            .timestamps(true)
+            .tail("100")
+            .build();
+        let mut stream = self.docker.logs(&container_name(id), Some(options));
+        let mut output = Vec::new();
+        while let Some(item) = stream.next().await {
+            let item = item.map_err(|_| RuntimeError::OperationFailed("read container logs"))?;
+            let (kind, bytes) = match item {
+                bollard::container::LogOutput::StdOut { message } => ("stdout", message),
+                bollard::container::LogOutput::StdErr { message } => ("stderr", message),
+                bollard::container::LogOutput::Console { message } => ("stdout", message),
+                bollard::container::LogOutput::StdIn { .. } => continue,
+            };
+            for line in String::from_utf8_lossy(&bytes).lines() {
+                if output.len() == 64 {
+                    return Ok(output);
+                }
+                output.push((kind.to_owned(), line.chars().take(4096).collect()));
+            }
+        }
+        Ok(output)
+    }
+
+    pub async fn send_console_input(&self, id: Uuid, input: &str) -> Result<(), RuntimeError> {
+        use tokio::io::AsyncWriteExt;
+        let options = AttachContainerOptionsBuilder::default()
+            .stdin(true)
+            .stdout(false)
+            .stderr(false)
+            .stream(true)
+            .logs(false)
+            .build();
+        let mut attached = self
+            .docker
+            .attach_container(&container_name(id), Some(options))
+            .await
+            .map_err(|_| RuntimeError::OperationFailed("attach container input"))?;
+        attached
+            .input
+            .write_all(input.as_bytes())
+            .await
+            .map_err(|_| RuntimeError::OperationFailed("write container input"))?;
+        attached
+            .input
+            .write_all(b"\n")
+            .await
+            .map_err(|_| RuntimeError::OperationFailed("write container input"))?;
+        attached
+            .input
+            .flush()
+            .await
+            .map_err(|_| RuntimeError::OperationFailed("flush container input"))
     }
 }
 
@@ -345,6 +416,10 @@ impl Runtime for DockerRuntime {
             Some(ContainerStateStatusEnum::REMOVING) => ContainerState::Removing,
             Some(ContainerStateStatusEnum::EMPTY) | None => ContainerState::Unknown,
         })
+    }
+
+    async fn send_input(&self, id: Uuid, input: &str) -> Result<(), RuntimeError> {
+        self.send_console_input(id, input).await
     }
 }
 
@@ -535,6 +610,12 @@ fn container_body(
     Ok(ContainerCreateBody {
         image: Some(spec.image.clone()),
         user: Some(container_user.to_owned()),
+        attach_stdin: Some(true),
+        attach_stdout: Some(true),
+        attach_stderr: Some(true),
+        open_stdin: Some(true),
+        stdin_once: Some(false),
+        tty: Some(false),
         working_dir: Some(SERVER_DATA_PATH.to_owned()),
         entrypoint,
         cmd,
@@ -576,6 +657,10 @@ mod tests {
         let data_dir = Path::new("/var/lib/elynfaahost/servers/test-id");
         let body = container_body(&spec, data_dir, "ehnet-test", "1000:1000")
             .expect("valid spec should build");
+        assert_eq!(body.open_stdin, Some(true));
+        assert_eq!(body.attach_stdin, Some(true));
+        assert_eq!(body.stdin_once, Some(false));
+        assert_eq!(body.tty, Some(false));
         let host = body.host_config.expect("host config");
         assert_eq!(body.user.as_deref(), Some("1000:1000"));
         assert_eq!(host.memory, Some(1024 * 1024 * 1024));

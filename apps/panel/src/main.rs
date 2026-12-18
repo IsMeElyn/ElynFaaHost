@@ -1,5 +1,8 @@
 use axum::{
-    extract::{Path, State},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, Query, State,
+    },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -9,7 +12,13 @@ use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{sqlite::SqlitePoolOptions, SqlitePool};
-use std::{env, net::SocketAddr};
+use std::{
+    collections::HashMap,
+    env,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use subtle::ConstantTimeEq;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -18,6 +27,40 @@ use uuid::Uuid;
 struct AppState {
     pool: SqlitePool,
     bootstrap_token: Option<String>,
+    console_events: tokio::sync::broadcast::Sender<ConsoleEvent>,
+    console_tickets: Arc<Mutex<HashMap<String, (Uuid, Instant)>>>,
+}
+
+#[derive(Clone, Serialize)]
+struct ConsoleEvent {
+    server_id: Uuid,
+    stream: String,
+    line: String,
+}
+#[derive(Serialize)]
+struct ConsoleTicket {
+    ticket: String,
+}
+#[derive(Deserialize)]
+struct ConsoleTicketQuery {
+    ticket: String,
+}
+#[derive(Deserialize)]
+struct ConsoleLogRequest {
+    lines: Vec<ConsoleLogLine>,
+}
+#[derive(Deserialize)]
+struct ConsoleLogLine {
+    stream: String,
+    line: String,
+}
+#[derive(Deserialize)]
+struct ConsoleInputRequest {
+    command: String,
+}
+#[derive(Serialize)]
+struct ConsoleServer {
+    server_id: Uuid,
 }
 
 #[derive(Serialize)]
@@ -40,6 +83,8 @@ struct HeartbeatRequest {
 #[serde(rename_all = "snake_case")]
 enum NodeCommandAction {
     Create,
+    Reconfigure,
+    SendInput,
     Start,
     Stop,
     Restart,
@@ -50,6 +95,8 @@ impl NodeCommandAction {
     fn as_str(self) -> &'static str {
         match self {
             Self::Create => "create",
+            Self::Reconfigure => "reconfigure",
+            Self::SendInput => "send_input",
             Self::Start => "start",
             Self::Stop => "stop",
             Self::Restart => "restart",
@@ -70,7 +117,7 @@ struct CreateContainerSpec {
     ports: Vec<CreatePortMapping>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct CreatePortMapping {
     bind_address: std::net::IpAddr,
     host_port: u16,
@@ -107,6 +154,7 @@ struct NodeCommand {
     server_id: Uuid,
     action: NodeCommandAction,
     spec: Option<CreateContainerSpec>,
+    input: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +167,17 @@ struct CommandResultRequest {
 struct CreateServerRequest {
     node_id: Uuid,
     name: String,
+    image: String,
+    memory_bytes: u64,
+    cpu_millis: u32,
+    process_limit: u32,
+    startup_command: Option<String>,
+    environment: std::collections::BTreeMap<String, String>,
+    ports: Vec<CreatePortMapping>,
+}
+
+#[derive(Deserialize)]
+struct UpdateServerConfigRequest {
     image: String,
     memory_bytes: u64,
     cpu_millis: u32,
@@ -255,6 +314,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bootstrap_token: env::var("ELYNS_BOOTSTRAP_TOKEN")
             .ok()
             .filter(|token| token.len() >= 32),
+        console_events: tokio::sync::broadcast::channel(256).0,
+        console_tickets: Arc::new(Mutex::new(HashMap::new())),
     };
     if state.bootstrap_token.is_none() {
         tracing::warn!(
@@ -275,9 +336,30 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v1/nodes", get(list_nodes).post(register_node))
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/:server_id", get(get_server))
+        .route(
+            "/api/v1/servers/:server_id/config",
+            post(update_server_config),
+        )
+        .route(
+            "/api/v1/servers/:server_id/console/ticket",
+            post(create_console_ticket),
+        )
+        .route("/api/v1/servers/:server_id/console", get(server_console_ws))
+        .route(
+            "/api/v1/servers/:server_id/console/input",
+            post(send_console_input),
+        )
         .route("/api/v1/servers/:server_id/power", post(power_server))
         .route("/api/v1/nodes/:node_id/heartbeat", post(receive_heartbeat))
         .route("/api/v1/nodes/:node_id/commands", get(poll_node_command))
+        .route(
+            "/api/v1/nodes/:node_id/console/servers",
+            get(list_node_console_servers),
+        )
+        .route(
+            "/api/v1/nodes/:node_id/servers/:server_id/console",
+            post(receive_console_logs),
+        )
         .route(
             "/api/v1/nodes/:node_id/commands/:command_id/result",
             post(report_node_command_result),
@@ -301,6 +383,201 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
     };
     let status = if database == "ok" { "ok" } else { "degraded" };
     Json(HealthResponse { status, database })
+}
+
+async fn create_console_ticket(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<ConsoleTicket>, ApiError> {
+    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    let server_id = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    let exists = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM servers WHERE id = ?")
+        .bind(server_id.to_string())
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not check server"))?;
+    if exists != 1 {
+        return Err(ApiError(StatusCode::NOT_FOUND, "server not found"));
+    }
+    let mut bytes = [0_u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let ticket = hex::encode(bytes);
+    let mut tickets = state
+        .console_tickets
+        .lock()
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "console unavailable"))?;
+    tickets.retain(|_, (_, expiry)| *expiry > Instant::now());
+    tickets.insert(
+        ticket.clone(),
+        (server_id, Instant::now() + Duration::from_secs(60)),
+    );
+    Ok(Json(ConsoleTicket { ticket }))
+}
+
+async fn server_console_ws(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    Query(query): Query<ConsoleTicketQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<impl IntoResponse, ApiError> {
+    let server_id = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    let valid = state
+        .console_tickets
+        .lock()
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "console unavailable"))?
+        .remove(&query.ticket)
+        .is_some_and(|(allowed, expiry)| allowed == server_id && expiry > Instant::now());
+    if !valid {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "invalid or expired console ticket",
+        ));
+    }
+    Ok(ws.on_upgrade(move |socket| {
+        stream_console(socket, state.console_events.subscribe(), server_id)
+    }))
+}
+
+async fn send_console_input(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<ConsoleInputRequest>,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    let server_uuid = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    let command = request.command.trim();
+    if command.is_empty() || command.len() > 1024 || command.chars().any(|ch| ch.is_control()) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "console command must be 1-1024 printable bytes",
+        ));
+    }
+    let row = sqlx::query_as::<_, (String, String)>("SELECT servers.node_id, servers.status FROM servers JOIN nodes ON nodes.id = servers.node_id WHERE servers.id = ? AND nodes.status = 'online' AND nodes.revoked_at IS NULL")
+        .bind(&server_id).fetch_optional(&state.pool).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read server"))?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "server or online node not found"))?;
+    if row.1 != "running" {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "server must be running to accept console input",
+        ));
+    }
+    let command_id = Uuid::new_v4();
+    let payload = serde_json::json!({"command": command}).to_string();
+    sqlx::query("INSERT INTO node_commands (id, node_id, server_id, action, payload) VALUES (?, ?, ?, 'send_input', ?)")
+        .bind(command_id.to_string()).bind(row.0).bind(server_uuid.to_string()).bind(payload)
+        .execute(&state.pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not queue console input"))?;
+    Ok((StatusCode::ACCEPTED, Json(CommandResponse { command_id })))
+}
+
+async fn stream_console(
+    socket: WebSocket,
+    mut events: tokio::sync::broadcast::Receiver<ConsoleEvent>,
+    server_id: Uuid,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    let (mut sender, mut receiver) = socket.split();
+    loop {
+        tokio::select! {
+            incoming = receiver.next() => match incoming {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                _ => {}
+            },
+            event = events.recv() => match event {
+                Ok(event) if event.server_id == server_id => {
+                    let Ok(message) = serde_json::to_string(&event) else { continue };
+                    if sender.send(Message::Text(message)).await.is_err() { break; }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+}
+
+async fn list_node_console_servers(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ConsoleServer>>, ApiError> {
+    let node_id =
+        Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
+    authorize_node(&state.pool, &headers, node_id).await?;
+    let ids = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM servers WHERE node_id = ? AND status = 'running'",
+    )
+    .bind(node_id.to_string())
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not list running servers",
+        )
+    })?;
+    Ok(Json(
+        ids.into_iter()
+            .filter_map(|id| Uuid::parse_str(&id).ok())
+            .map(|server_id| ConsoleServer { server_id })
+            .collect(),
+    ))
+}
+
+async fn receive_console_logs(
+    State(state): State<AppState>,
+    Path((node_id, server_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(request): Json<ConsoleLogRequest>,
+) -> Result<StatusCode, ApiError> {
+    let node_id =
+        Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
+    let server_id = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    authorize_node(&state.pool, &headers, node_id).await?;
+    if request.lines.len() > 64
+        || request.lines.iter().any(|line| {
+            !matches!(line.stream.as_str(), "stdout" | "stderr")
+                || line.line.len() > 4096
+                || line.line.contains('\0')
+        })
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid console log batch",
+        ));
+    }
+    let assigned = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM servers WHERE id = ? AND node_id = ? AND status = 'running'",
+    )
+    .bind(server_id.to_string())
+    .bind(node_id.to_string())
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not authorize server logs",
+        )
+    })?;
+    if assigned != 1 {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "running server not found on node",
+        ));
+    }
+    for line in request.lines {
+        let _ = state.console_events.send(ConsoleEvent {
+            server_id,
+            stream: line.stream,
+            line: line.line,
+        });
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn register_node(
@@ -620,6 +897,104 @@ async fn power_server(
     Ok((StatusCode::ACCEPTED, Json(CommandResponse { command_id })))
 }
 
+async fn update_server_config(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<UpdateServerConfigRequest>,
+) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
+    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    let server_id = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    let row =
+        sqlx::query_as::<_, (String, String)>("SELECT node_id, name FROM servers WHERE id = ?")
+            .bind(server_id.to_string())
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read server"))?
+            .ok_or(ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    validate_server_request(&CreateServerRequest {
+        node_id: Uuid::parse_str(&row.0)
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid server record"))?,
+        name: row.1,
+        image: request.image.clone(),
+        memory_bytes: request.memory_bytes,
+        cpu_millis: request.cpu_millis,
+        process_limit: request.process_limit,
+        startup_command: request.startup_command.clone(),
+        environment: request.environment.clone(),
+        ports: request.ports.clone(),
+    })?;
+    let mut transaction = state.pool.begin().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not start configuration transaction",
+        )
+    })?;
+    let node_online = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM nodes WHERE id = ? AND status = 'online' AND revoked_at IS NULL",
+    )
+    .bind(&row.0)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not check node"))?;
+    if node_online != 1 {
+        return Err(ApiError(StatusCode::CONFLICT, "server node is offline"));
+    }
+    let status = sqlx::query_scalar::<_, String>("SELECT status FROM servers WHERE id = ?")
+        .bind(server_id.to_string())
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not read server state",
+            )
+        })?;
+    if !matches!(status.as_str(), "offline" | "error") {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "server must be offline before configuration changes",
+        ));
+    }
+    let spec = CreateContainerSpec {
+        id: server_id,
+        image: request.image.clone(),
+        memory_bytes: request.memory_bytes,
+        cpu_millis: request.cpu_millis,
+        process_limit: request.process_limit,
+        startup_command: request.startup_command.clone(),
+        environment: request.environment.clone(),
+        ports: request.ports.clone(),
+    };
+    let payload = serde_json::to_string(&spec)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid server configuration"))?;
+    let environment = serde_json::to_string(&request.environment)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid server environment"))?;
+    let ports = serde_json::to_string(&request.ports)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid server ports"))?;
+    let command_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO node_commands (id, node_id, server_id, action, payload) VALUES (?, ?, ?, 'reconfigure', ?)")
+        .bind(command_id.to_string()).bind(&row.0).bind(server_id.to_string()).bind(payload)
+        .execute(&mut *transaction).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not queue configuration update"))?;
+    let updated = sqlx::query("UPDATE servers SET image = ?, memory_bytes = ?, cpu_millis = ?, process_limit = ?, startup_command = ?, environment_json = ?, ports_json = ?, status = 'installing', last_error = NULL, last_command_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND status IN ('offline', 'error')")
+        .bind(request.image).bind(request.memory_bytes as i64).bind(i64::from(request.cpu_millis)).bind(i64::from(request.process_limit)).bind(request.startup_command).bind(environment).bind(ports).bind(command_id.to_string()).bind(server_id.to_string())
+        .execute(&mut *transaction).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not update server configuration"))?;
+    if updated.rows_affected() != 1 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "server state changed; retry",
+        ));
+    }
+    transaction.commit().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not save configuration update",
+        )
+    })?;
+    Ok((StatusCode::ACCEPTED, Json(CommandResponse { command_id })))
+}
+
 async fn load_server_summary(
     pool: &SqlitePool,
     server_id: Uuid,
@@ -783,15 +1158,28 @@ async fn poll_node_command(
                 server_id: Uuid::parse_str(&server_id).ok()?,
                 action: match action.as_str() {
                     "create" => NodeCommandAction::Create,
+                    "reconfigure" => NodeCommandAction::Reconfigure,
+                    "send_input" => NodeCommandAction::SendInput,
                     "start" => NodeCommandAction::Start,
                     "stop" => NodeCommandAction::Stop,
                     "restart" => NodeCommandAction::Restart,
                     "kill" => NodeCommandAction::Kill,
                     _ => return None,
                 },
-                spec: match payload {
-                    Some(payload) => Some(serde_json::from_str(&payload).ok()?),
-                    None => None,
+                spec: if action.as_str() == "send_input" {
+                    None
+                } else {
+                    payload
+                        .as_ref()
+                        .and_then(|value| serde_json::from_str(value).ok())
+                },
+                input: if action.as_str() == "send_input" {
+                    payload
+                        .as_ref()
+                        .and_then(|value| serde_json::from_str::<ConsoleInputRequest>(value).ok())
+                        .map(|input| input.command)
+                } else {
+                    None
                 },
             })
         })
@@ -851,7 +1239,7 @@ async fn report_node_command_result(
         "error"
     } else {
         match command.1.as_str() {
-            "create" | "stop" | "kill" => "offline",
+            "create" | "reconfigure" | "stop" | "kill" => "offline",
             "start" | "restart" => "running",
             _ => "error",
         }
@@ -1091,6 +1479,8 @@ mod tests {
         build_router(AppState {
             pool,
             bootstrap_token: Some("bootstrap-secret-012345678901234567890".to_owned()),
+            console_events: tokio::sync::broadcast::channel(256).0,
+            console_tickets: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -1141,6 +1531,8 @@ mod tests {
         let app = build_router(AppState {
             pool,
             bootstrap_token: None,
+            console_events: tokio::sync::broadcast::channel(256).0,
+            console_tickets: Arc::new(Mutex::new(HashMap::new())),
         });
         let response = app
             .oneshot(request(
@@ -1383,6 +1775,44 @@ mod tests {
             .expect("router should respond");
         assert_eq!(response_json(empty_poll).await, serde_json::json!([]));
 
+        let config_uri = format!("{detail_uri}/config");
+        let config_update = app.clone().oneshot(request(
+            "POST", &config_uri, Some(bootstrap),
+            Some(r#"{"image":"ghcr.io/example/game:2","memory_bytes":1073741824,"cpu_millis":1500,"process_limit":300,"startup_command":"./run.sh","environment":{"PORT":"25566"},"ports":[{"bind_address":"127.0.0.1","host_port":25566,"container_port":25566,"protocol":"tcp"}]}"#),
+        )).await.expect("router should respond");
+        assert_eq!(config_update.status(), StatusCode::ACCEPTED);
+        let config_command_id = response_json(config_update).await["command_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let config_poll = app
+            .clone()
+            .oneshot(request("GET", &commands_uri, Some(token), None))
+            .await
+            .expect("router should respond");
+        let config_command = response_json(config_poll).await;
+        assert_eq!(config_command[0]["action"], "reconfigure");
+        assert_eq!(config_command[0]["spec"]["image"], "ghcr.io/example/game:2");
+        let config_result = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("{commands_uri}/{config_command_id}/result"),
+                Some(token),
+                Some(r#"{"succeeded":true}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(config_result.status(), StatusCode::NO_CONTENT);
+        let updated_detail = app
+            .clone()
+            .oneshot(request("GET", &detail_uri, Some(bootstrap), None))
+            .await
+            .expect("router should respond");
+        let updated_detail = response_json(updated_detail).await;
+        assert_eq!(updated_detail["image"], "ghcr.io/example/game:2");
+        assert_eq!(updated_detail["ports"][0]["host_port"], 25566);
+
         let duplicate_result = app
             .clone()
             .oneshot(request(
@@ -1443,9 +1873,78 @@ mod tests {
             .expect("router should respond");
         assert_eq!(start_reported.status(), StatusCode::NO_CONTENT);
         let running_detail = app
+            .clone()
             .oneshot(request("GET", &detail_uri, Some(bootstrap), None))
             .await
             .expect("router should respond");
         assert_eq!(response_json(running_detail).await["status"], "running");
+        let running_config = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &config_uri,
+                Some(bootstrap),
+                Some(r#"{"image":"ghcr.io/example/game:3","memory_bytes":1073741824,"cpu_millis":1500,"process_limit":300,"startup_command":null,"environment":{},"ports":[]}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(running_config.status(), StatusCode::CONFLICT);
+        let ticket_response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("{detail_uri}/console/ticket"),
+                Some(bootstrap),
+                None,
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(ticket_response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(ticket_response).await["ticket"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+        let log_ingest = app.clone().oneshot(request(
+            "POST", &format!("/api/v1/nodes/{node_id}/servers/{server_id}/console"), Some(token),
+            Some(r#"{"lines":[{"stream":"stdout","line":"server ready"},{"stream":"stderr","line":"warning"}]}"#),
+        )).await.expect("router should respond");
+        assert_eq!(log_ingest.status(), StatusCode::NO_CONTENT);
+        let input_response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("{detail_uri}/console/input"),
+                Some(bootstrap),
+                Some(r#"{"command":"say hello"}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(input_response.status(), StatusCode::ACCEPTED);
+        let input_command_id = response_json(input_response).await["command_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let input_poll = app
+            .clone()
+            .oneshot(request("GET", &commands_uri, Some(token), None))
+            .await
+            .expect("router should respond");
+        let input_command = response_json(input_poll).await;
+        assert_eq!(input_command[0]["action"], "send_input");
+        assert_eq!(input_command[0]["input"], "say hello");
+        let input_result = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &format!("{commands_uri}/{input_command_id}/result"),
+                Some(token),
+                Some(r#"{"succeeded":true}"#),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(input_result.status(), StatusCode::NO_CONTENT);
     }
 }

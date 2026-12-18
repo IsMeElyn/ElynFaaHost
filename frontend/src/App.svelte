@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
 
   type HealthResponse = { status: 'ok' | 'degraded'; database: 'ok' | 'error' };
   type NodeSummary = { node_id: string; name: string; status: string; last_seen_at: string | null };
@@ -20,7 +20,9 @@
     environment: Record<string, string>;
     ports: Array<{ bind_address: string; host_port: number; container_port: number; protocol: 'tcp' | 'udp' }>;
   };
+  type ServerConfig = Pick<ServerDetail, 'image' | 'memory_bytes' | 'cpu_millis' | 'process_limit' | 'startup_command' | 'environment' | 'ports'>;
   type NodeCredential = { node_id: string; name: string; token: string };
+  type ConsoleEntry = { stream: 'stdout' | 'stderr'; line: string };
   type Page = 'overview' | 'servers' | 'nodes';
   const navItems: Array<{ id: Page; label: string; icon: string }> = [
     { id: 'overview', label: 'Overview', icon: '◫' },
@@ -42,6 +44,15 @@
   let loading = false;
   let showCreateServer = false;
   let showRegisterNode = false;
+  let consoleSocket: WebSocket | null = null;
+  let consoleEntries: ConsoleEntry[] = [];
+  let consoleSearch = '';
+  let consolePaused = false;
+  let consoleState = 'disconnected';
+  let consoleCommand = '';
+  let consoleElement: HTMLDivElement;
+  let showEditConfig = false;
+  let configForm = { image: '', memory_mb: 1024, cpu_millis: 1000, process_limit: 256, startup_command: '', environment_json: '{}', ports_json: '[]' };
   let newNodeName = '';
   let newNodeCredential: NodeCredential | null = null;
   let serverForm = {
@@ -182,8 +193,49 @@
     try {
       selectedServer = await adminFetch<ServerDetail>(`/api/v1/servers/${server.id}`);
       activePage = 'servers';
+      await connectConsole(server.id);
     } catch (error) {
       adminError = error instanceof Error ? error.message : 'Gagal membuka server.';
+    }
+  }
+
+  async function connectConsole(serverId: string) {
+    consoleSocket?.close();
+    consoleEntries = [];
+    consoleState = 'connecting';
+    try {
+      const { ticket } = await adminFetch<{ ticket: string }>(`/api/v1/servers/${serverId}/console/ticket`, { method: 'POST' });
+      const socketUrl = new URL(`api/v1/servers/${serverId}/console?ticket=${encodeURIComponent(ticket)}`, window.location.href);
+      socketUrl.protocol = socketUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(socketUrl);
+      consoleSocket = socket;
+      socket.onopen = () => (consoleState = 'connected');
+      socket.onclose = () => (consoleState = 'disconnected');
+      socket.onerror = () => (consoleState = 'connection error');
+      socket.onmessage = async (event) => {
+        const row = JSON.parse(event.data) as ConsoleEntry & { server_id: string };
+        if (row.server_id !== selectedServerId) return;
+        consoleEntries = [...consoleEntries.slice(-499), { stream: row.stream, line: row.line }];
+        if (!consolePaused) {
+          await tick();
+          if (consoleElement) consoleElement.scrollTop = consoleElement.scrollHeight;
+        }
+      };
+    } catch (error) {
+      consoleState = 'connection error';
+      adminError = error instanceof Error ? error.message : 'Console tidak dapat tersambung.';
+    }
+  }
+
+  async function sendConsoleCommand(event: SubmitEvent) {
+    event.preventDefault();
+    if (!selectedServer || !consoleCommand.trim()) return;
+    try {
+      await adminFetch(`/api/v1/servers/${selectedServer.id}/console/input`, { method: 'POST', body: JSON.stringify({ command: consoleCommand }) });
+      consoleCommand = '';
+      adminNotice = 'Perintah console dikirim ke node.';
+    } catch (error) {
+      adminError = error instanceof Error ? error.message : 'Perintah console gagal dikirim.';
     }
   }
 
@@ -202,12 +254,36 @@
     }
   }
 
+  function editServerConfig() {
+    if (!selectedServer) return;
+    configForm = { image: selectedServer.image, memory_mb: Math.round(selectedServer.memory_bytes / 1024 / 1024), cpu_millis: selectedServer.cpu_millis, process_limit: selectedServer.process_limit, startup_command: selectedServer.startup_command ?? '', environment_json: JSON.stringify(selectedServer.environment, null, 2), ports_json: JSON.stringify(selectedServer.ports, null, 2) };
+    showEditConfig = true;
+  }
+
+  async function saveServerConfig(event: SubmitEvent) {
+    event.preventDefault();
+    if (!selectedServer) return;
+    try {
+      const environment = JSON.parse(configForm.environment_json) as Record<string, string>;
+      const ports = JSON.parse(configForm.ports_json) as ServerDetail['ports'];
+      await adminFetch(`/api/v1/servers/${selectedServer.id}/config`, { method: 'POST', body: JSON.stringify({ image: configForm.image, memory_bytes: Math.round(configForm.memory_mb * 1024 * 1024), cpu_millis: Number(configForm.cpu_millis), process_limit: Number(configForm.process_limit), startup_command: configForm.startup_command || null, environment, ports }) });
+      showEditConfig = false;
+      adminNotice = 'Konfigurasi dikirim; node membuat ulang container dan mempertahankan direktori data.';
+      await loadAdminData();
+    } catch (error) {
+      adminError = error instanceof Error ? error.message : 'Gagal memperbarui konfigurasi.';
+    }
+  }
+
   function forgetAdminSession() {
     bootstrapToken = '';
     connected = false;
     nodes = [];
     servers = [];
     selectedServer = null;
+    consoleSocket?.close();
+    consoleSocket = null;
+    consoleState = 'disconnected';
     selectedServerId = '';
     newNodeCredential = null;
     adminNotice = '';
@@ -224,7 +300,10 @@
     const refreshTimer = setInterval(() => {
       if (connected && !loading) void loadAdminData();
     }, 5000);
-    return () => clearInterval(refreshTimer);
+    return () => {
+      clearInterval(refreshTimer);
+      consoleSocket?.close();
+    };
   });
 </script>
 
@@ -283,7 +362,12 @@
                 <div class="panel-heading"><div><h3>{selectedServer.name}</h3><p>{selectedServer.id}</p></div><span class="status-pill" class:running={selectedServer.status === 'running'}>{selectedServer.status}</span></div>
                 <dl><dt>Node</dt><dd>{nodes.find((node) => node.node_id === selectedServer?.node_id)?.name ?? selectedServer.node_id}</dd><dt>Image</dt><dd>{selectedServer.image}</dd><dt>Memory</dt><dd>{Math.round(selectedServer.memory_bytes / 1024 / 1024)} MB</dd><dt>CPU</dt><dd>{selectedServer.cpu_millis} millicores</dd><dt>Process limit</dt><dd>{selectedServer.process_limit}</dd><dt>Startup</dt><dd>{selectedServer.startup_command ?? 'Image default'}</dd><dt>Ports</dt><dd>{selectedServer.ports.map((port) => `${port.host_port} → ${port.container_port}/${port.protocol}`).join(', ') || 'None'}</dd></dl>
                 {#if selectedServer.last_error}<div class="notice error">{selectedServer.last_error}</div>{/if}
-                <div class="power-actions"><button class="primary-button" disabled={selectedServer.status !== 'offline' && selectedServer.status !== 'error'} on:click={() => powerServer('start')}>Start</button><button class="quiet-button bordered" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('restart')}>Restart</button><button class="quiet-button bordered" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('stop')}>Stop</button><button class="danger-button" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('kill')}>Kill</button></div>
+                <div class="power-actions"><button class="quiet-button bordered" disabled={!['offline', 'error'].includes(selectedServer.status)} on:click={editServerConfig}>Edit config</button><button class="primary-button" disabled={selectedServer.status !== 'offline' && selectedServer.status !== 'error'} on:click={() => powerServer('start')}>Start</button><button class="quiet-button bordered" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('restart')}>Restart</button><button class="quiet-button bordered" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('stop')}>Stop</button><button class="danger-button" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('kill')}>Kill</button></div>
+              </article>
+              <article class="panel console-panel">
+                <div class="panel-heading"><div><h3>Console</h3><p><i class="console-dot" class:connected={consoleState === 'connected'}></i>{consoleState}</p></div><div class="console-actions"><input aria-label="Search console" placeholder="Search output" bind:value={consoleSearch} /><button class="quiet-button bordered" on:click={() => (consolePaused = !consolePaused)}>{consolePaused ? 'Resume scroll' : 'Pause scroll'}</button><button class="quiet-button bordered" on:click={() => (consoleEntries = [])}>Clear</button><button class="quiet-button bordered" disabled={selectedServer?.status !== 'running'} on:click={() => connectConsole(selectedServer?.id ?? '')}>Reconnect</button></div></div>
+                <div class="console-output" bind:this={consoleElement} aria-live="off">{#each consoleEntries.filter((entry) => !consoleSearch || entry.line.toLowerCase().includes(consoleSearch.toLowerCase())) as entry}<div class:stderr={entry.stream === 'stderr'}><span>{entry.stream}</span>{entry.line}</div>{/each}{#if consoleEntries.length === 0}<p class="console-empty">Menunggu output dari node…</p>{/if}</div>
+                <form class="console-input" on:submit={sendConsoleCommand}><span>$</span><input bind:value={consoleCommand} disabled={selectedServer.status !== 'running'} maxlength="1024" placeholder="Send a command to the server console" aria-label="Console command" /><button class="primary-button" disabled={selectedServer.status !== 'running' || !consoleCommand.trim()}>Send</button></form>
               </article>
             {/if}
           </section>
@@ -318,6 +402,24 @@
         <label>Container port<input type="number" min="1" max="65535" bind:value={serverForm.container_port} /></label>
         <label>Protocol<select bind:value={serverForm.protocol}><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
         <div class="span-two modal-actions"><button class="quiet-button bordered" type="button" on:click={() => (showCreateServer = false)}>Cancel</button><button class="primary-button" type="submit">Create and queue</button></div>
+      </form>
+    </section>
+  </div>
+{/if}
+
+{#if showEditConfig}
+  <div class="modal-backdrop" role="presentation" on:click={(event) => event.target === event.currentTarget && (showEditConfig = false)}>
+    <section class="modal panel" role="dialog" aria-modal="true" aria-labelledby="edit-config-title">
+      <div class="panel-heading"><div><h3 id="edit-config-title">Edit server configuration</h3><p>Only available offline. The container is recreated; server data stays in its directory.</p></div><button class="quiet-button" on:click={() => (showEditConfig = false)}>Close</button></div>
+      <form class="form-grid" on:submit={saveServerConfig}>
+        <label class="span-two">Docker image<input required bind:value={configForm.image} /></label>
+        <label>Memory (MB)<input type="number" min="64" required bind:value={configForm.memory_mb} /></label>
+        <label>CPU (millicores)<input type="number" min="100" required bind:value={configForm.cpu_millis} /></label>
+        <label>Process limit<input type="number" min="1" required bind:value={configForm.process_limit} /></label>
+        <label>Startup command<input bind:value={configForm.startup_command} /></label>
+        <label class="span-two">Environment (JSON)<textarea rows="5" required bind:value={configForm.environment_json}></textarea></label>
+        <label class="span-two">Port mappings (JSON)<textarea rows="5" required bind:value={configForm.ports_json}></textarea></label>
+        <div class="modal-actions span-two"><button type="button" class="quiet-button bordered" on:click={() => (showEditConfig = false)}>Cancel</button><button class="primary-button" disabled={loading}>Apply configuration</button></div>
       </form>
     </section>
   </div>
