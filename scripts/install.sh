@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=scripts/lib/common.sh
 source "$SCRIPT_DIR/lib/common.sh"
 
 dry_run=0
@@ -22,7 +22,9 @@ fi
 
 eh_info "ElynFaaHost installer — diagnostic preview"
 eh_info "No packages, files, services, or firewall rules will be changed."
+# shellcheck source=scripts/lib/detect-os.sh
 source "$SCRIPT_DIR/lib/detect-os.sh"
+# shellcheck source=scripts/lib/dependencies.sh
 source "$SCRIPT_DIR/lib/dependencies.sh"
 
 if (( dry_run )); then

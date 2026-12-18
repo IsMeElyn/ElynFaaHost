@@ -19,7 +19,8 @@ else
   eh_info "Docker binary: absent (runtime setup is a later milestone)."
 fi
 
-available_kb="$(df -Pk "${ROOT_DIR:-/}" 2>/dev/null | awk 'NR==2 {print $4}')"
+project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+available_kb="$(df -Pk "$project_root" 2>/dev/null | awk 'NR==2 {print $4}')"
 if [[ "$available_kb" =~ ^[0-9]+$ ]]; then
   eh_info "Available disk: $((available_kb / 1024)) MiB"
 else

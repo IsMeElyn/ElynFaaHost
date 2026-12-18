@@ -13,11 +13,15 @@ struct HealthResponse {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .init();
 
     let host = env::var("ELYNS_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
-    let port = env::var("ELYNS_PORT").unwrap_or_else(|_| "8080".to_owned()).parse::<u16>()?;
+    let port = env::var("ELYNS_PORT")
+        .unwrap_or_else(|_| "8080".to_owned())
+        .parse::<u16>()?;
     let database_url = env::var("ELYNS_DATABASE_URL")
         .unwrap_or_else(|_| "sqlite://data/elynfaahost.db?mode=rwc".to_owned());
     if let Some(path) = database_url.strip_prefix("sqlite://") {
@@ -51,4 +55,38 @@ async fn health(pool: SqlitePool) -> Json<HealthResponse> {
     };
     let status = if database == "ok" { "ok" } else { "degraded" };
     Json(HealthResponse { status, database })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn health_reports_database_connection() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory SQLite should open");
+
+        let Json(response) = health(pool).await;
+
+        assert_eq!(response.status, "ok");
+        assert_eq!(response.database, "ok");
+    }
+
+    #[tokio::test]
+    async fn health_reports_degraded_when_database_is_closed() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory SQLite should open");
+        pool.close().await;
+
+        let Json(response) = health(pool).await;
+
+        assert_eq!(response.status, "degraded");
+        assert_eq!(response.database, "error");
+    }
 }

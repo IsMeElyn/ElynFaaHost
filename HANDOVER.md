@@ -2,7 +2,7 @@
 
 ## Current state
 
-The repository is at the first Phase 1 foundation slice. `apps/panel` is an Axum HTTP process that opens a SQLite pool and answers `GET /api/v1/health`. `frontend/` is a Svelte 4 + TypeScript static dashboard shell. `scripts/install.sh` is read-only diagnostics only.
+Phase 1 foundation is implemented and verified. `apps/panel` is an Axum HTTP process that opens a SQLite pool and answers `GET /api/v1/health`. `frontend/` is a Svelte 4 + TypeScript dashboard shell that displays live API/database health; server metrics and navigation remain preview-only. `scripts/install.sh` is read-only diagnostics only.
 
 ## Layout
 
@@ -16,10 +16,10 @@ The repository is at the first Phase 1 foundation slice. `apps/panel` is an Axum
 
 - Backend: `cargo run -p elynfaahost-panel`
 - Frontend: `cd frontend && npm install && npm run dev`
-- Checks: `cargo check --workspace`, `npm run check`, `npm run build`
+- Checks: `cargo fmt --all -- --check`, `cargo check --workspace`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, frontend `npm run check` and `npm run build`
 - Installer diagnostics: `bash scripts/install.sh --dry-run`
 
-Rust/Cargo and Node.js/npm commands have not been run because those toolchains are absent here. `bash -n scripts/install.sh scripts/lib/common.sh scripts/lib/detect-os.sh scripts/lib/dependencies.sh`, `bash scripts/install.sh --dry-run`, and `git diff --check` passed. The installer is read-only and can be inspected without root.
+All listed Rust and frontend checks passed in this workspace. Rustup binaries are installed in `~/.cargo/bin`, which must be added to `PATH` in shells that do not source `~/.cargo/env`. ShellCheck, Bash syntax, installer dry-run, and a live HTTP health request passed. Rust currently has two unit tests for healthy and unavailable database states.
 
 ## Configuration
 
@@ -31,13 +31,12 @@ Rust/Cargo and Node.js/npm commands have not been run because those toolchains a
 - The panel binds to loopback by default.
 - Frontend currently presents empty states; actions are disabled and no server operations exist.
 - Docker access, authentication, authorization, node daemon, and installation mutations are not implemented.
-- Local checkpoint: `e3bc51d chore: initialize project foundation` (branch `main`). It used explicit per-command identity `Codex <codex@localhost>` because Git identity is otherwise unset.
-- `git ls-remote --heads origin main` could not authenticate to GitHub over HTTPS. Push was not attempted; retry after credentials are available, first checking the remote branch state.
+- Initial foundation checkpoint: `e3bc51d chore: initialize project foundation`.
+- Git author identity is unset globally/locally; commits use explicit per-command identity `Codex <codex@localhost>`.
 
 ## Next steps
 
-1. Verify dependencies/toolchains and correct compile issues.
-2. Add config parsing/validation and an initial migration.
-3. Connect frontend health indicator to `/api/v1/health` with loading/error states.
+1. Start Phase 2 with a design for authenticated panel-to-node communication and node credential rotation/revocation.
+2. Add the node daemon only after the protocol and trust boundaries are documented.
+3. Keep Docker operations inside the node daemon and add integration tests before exposing lifecycle APIs.
 4. Expand installer diagnostics tests before any host-changing installation behavior.
-5. Retry remote branch inspection and push after GitHub authentication becomes available.

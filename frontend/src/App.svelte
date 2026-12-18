@@ -1,5 +1,20 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
+
   const sections = ['Overview', 'Servers', 'Nodes', 'Monitoring', 'Backups', 'Schedules', 'Audit Logs', 'Settings'];
+  type HealthResponse = { status: 'ok' | 'degraded'; database: 'ok' | 'error' };
+  let health: HealthResponse | null = null;
+  let healthError = false;
+
+  onMount(async () => {
+    try {
+      const response = await fetch('/api/v1/health');
+      if (!response.ok) throw new Error(`Health request failed (${response.status})`);
+      health = await response.json();
+    } catch {
+      healthError = true;
+    }
+  });
 </script>
 
 <svelte:head>
@@ -12,16 +27,16 @@
     <div class="workspace"><span class="eyebrow">WORKSPACE</span><span class="workspace-name">Local panel</span><span class="online-dot"></span></div>
     <nav aria-label="Main navigation">
       {#each sections as section, i}
-        <a class:active={i === 0} href={'#' + section.toLowerCase().replaceAll(' ', '-')}>{#if i === 0}<span class="nav-icon">◫</span>{:else}<span class="nav-icon">·</span>{/if}{section}</a>
+        <div class="nav-item" class:active={i === 0} aria-current={i === 0 ? 'page' : undefined} title={i === 0 ? undefined : 'Planned for a later milestone'}>{#if i === 0}<span class="nav-icon">◫</span>{:else}<span class="nav-icon">·</span>{/if}{section}</div>
       {/each}
     </nav>
     <div class="sidebar-footer"><span class="avatar">EF</span><span class="user"><strong>Administrator</strong><small>Local development</small></span><span class="more">···</span></div>
   </aside>
 
   <main>
-    <header class="topbar"><div class="breadcrumbs">Workspace <span>/</span> Overview</div><button class="search" aria-label="Search">⌕ <span>Search</span><kbd>Ctrl K</kbd></button><button class="icon-button" aria-label="Notifications">♧</button></header>
+    <header class="topbar"><div class="breadcrumbs">Workspace <span>/</span> Overview</div><button class="search" aria-label="Search" disabled title="Search is planned for a later milestone">⌕ <span>Search</span><kbd>Ctrl K</kbd></button><button class="icon-button" aria-label="Notifications" disabled title="Notifications are planned for a later milestone">♧</button></header>
     <div class="content">
-      <div class="page-heading"><div><div class="eyebrow">SYSTEM OVERVIEW</div><h1>Overview</h1><p class="subheading">Monitor your game server infrastructure.</p></div><div class="heading-actions"><span class="refresh-label"><i></i> Live status</span><button class="primary-button" disabled title="Server provisioning is planned for a later milestone">＋ Create server</button></div></div>
+      <div class="page-heading"><div><div class="eyebrow">SYSTEM OVERVIEW</div><h1>Overview</h1><p class="subheading">Monitor your game server infrastructure.</p></div><div class="heading-actions"><span class="refresh-label"><i class:up={health?.status === 'ok'} class:down={healthError || health?.status === 'degraded'}></i>{#if healthError}API unavailable{:else if health}API {health.status} · DB {health.database}{:else}Connecting to API…{/if}</span><button class="primary-button" disabled title="Server provisioning is planned for a later milestone">＋ Create server</button></div></div>
 
       <section class="stats" aria-label="Server summary">
         <article class="stat-card"><div class="stat-title">Total servers <span>↗</span></div><strong>—</strong><small>No servers yet</small></article>

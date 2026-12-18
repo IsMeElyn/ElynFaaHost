@@ -1,6 +1,6 @@
 # Project status
 
-**Stage:** Phase 1 — foundation in progress (0.1.0-dev)
+**Stage:** Phase 1 — foundation verified (0.1.0-dev)
 
 ## Completed
 
@@ -9,23 +9,21 @@
 - Initial Svelte 4 + TypeScript OLED-black dashboard shell created.
 - Read-only Linux installer diagnostics and dry-run entry point added.
 - Architecture, handover, ADR, and documentation structure started.
-- Installer syntax check and read-only dry-run passed; `git diff --cached --check` passed before checkpoint.
-- Foundation checkpoint committed locally as `e3bc51d` (`chore: initialize project foundation`).
-
-## In progress
-
-- Verify Rust and frontend compilation when the required toolchains are available.
-- Push the local checkpoint after GitHub authentication is available.
+- Frontend now reads the real panel health endpoint and reports API/database status.
+- Added health tests for available and closed database pools.
+- Installer syntax, ShellCheck, and read-only dry-run passed.
+- Rust format, check, tests (2 passed), and Clippy passed; frontend check and production build passed.
+- Live `GET /api/v1/health` returned `{"status":"ok","database":"ok"}`.
+- Lockfiles are present for reproducible Rust and frontend dependencies.
+- Changes from the initial foundation are committed locally and should be pushed after verification.
 
 ## Known issues / blockers
 
-- Rust/Cargo and Node.js/npm are not installed in this environment, so compilation and frontend checks have not run.
-- Git author identity is not configured globally/locally; the checkpoint used explicit per-command identity `Codex <codex@localhost>`.
-- GitHub HTTPS authentication is unavailable, so remote branch state could not be checked and push has not occurred.
+- Rustup is installed under `~/.cargo/bin`, which is not in this agent shell's `PATH`; commands work when that directory is prepended.
 - Installer currently performs diagnostics only; it does not install software or modify the host.
-- Frontend data is static preview content and is not connected to the health API.
+- Frontend server/node/metrics/activity data remains empty preview content.
 - No migrations or application tables exist yet.
 
 ## Next task
 
-Install or provide Rust stable and Node.js toolchains, then validate the build, add the first SQLx migration and application configuration validation, and connect frontend health status to the backend.
+Begin Phase 2 design with the authenticated panel-to-node protocol and node daemon skeleton, after agreeing on protocol and credential lifecycle from the architecture requirements. Keep Docker access in the node daemon only.
