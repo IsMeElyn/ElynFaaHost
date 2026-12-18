@@ -192,8 +192,27 @@ async fn run_command(
     runtime: &dyn Runtime,
     command: &NodeCommand,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let current = runtime.inspect(command.server_id).await?;
+    let current = if matches!(command.action, NodeCommandAction::Create) {
+        ContainerState::Unknown
+    } else {
+        runtime.inspect(command.server_id).await?
+    };
     match command.action {
+        NodeCommandAction::Create => {
+            let spec = command.spec.as_ref().ok_or(
+                elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                    "create command is missing its specification",
+                ),
+            )?;
+            if spec.id != command.server_id {
+                return Err(elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                    "create command server ID does not match its specification",
+                )
+                .into());
+            }
+            runtime.create(spec).await?;
+            Ok(())
+        }
         NodeCommandAction::Start if current == ContainerState::Running => Ok(()),
         NodeCommandAction::Start => runtime.start(command.server_id).await.map_err(Into::into),
         NodeCommandAction::Stop
@@ -237,6 +256,7 @@ mod tests {
 
     struct MockRuntime {
         state: ContainerState,
+        creates: AtomicUsize,
         starts: AtomicUsize,
         stops: AtomicUsize,
         kills: AtomicUsize,
@@ -252,6 +272,7 @@ mod tests {
             &self,
             _spec: &elynfaahost_node_daemon::runtime::ContainerSpec,
         ) -> Result<String, elynfaahost_node_daemon::runtime::RuntimeError> {
+            self.creates.fetch_add(1, Ordering::SeqCst);
             Ok(String::new())
         }
 
@@ -332,6 +353,7 @@ mod tests {
     async fn lifecycle_commands_are_safe_to_retry() {
         let running = MockRuntime {
             state: ContainerState::Running,
+            creates: AtomicUsize::new(0),
             starts: AtomicUsize::new(0),
             stops: AtomicUsize::new(0),
             kills: AtomicUsize::new(0),
@@ -340,6 +362,7 @@ mod tests {
             command_id: Uuid::new_v4(),
             server_id: Uuid::new_v4(),
             action: NodeCommandAction::Start,
+            spec: None,
         };
         run_command(&running, &command)
             .await
@@ -348,6 +371,7 @@ mod tests {
 
         let exited = MockRuntime {
             state: ContainerState::Exited,
+            creates: AtomicUsize::new(0),
             starts: AtomicUsize::new(0),
             stops: AtomicUsize::new(0),
             kills: AtomicUsize::new(0),
@@ -356,10 +380,39 @@ mod tests {
             command_id: Uuid::new_v4(),
             server_id: Uuid::new_v4(),
             action: NodeCommandAction::Stop,
+            spec: None,
         };
         run_command(&exited, &command)
             .await
             .expect("stopping an exited server should succeed");
         assert_eq!(exited.stops.load(Ordering::SeqCst), 0);
+
+        let create_runtime = MockRuntime {
+            state: ContainerState::Unknown,
+            creates: AtomicUsize::new(0),
+            starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            kills: AtomicUsize::new(0),
+        };
+        let server_id = Uuid::new_v4();
+        let create_command = NodeCommand {
+            command_id: Uuid::new_v4(),
+            server_id,
+            action: NodeCommandAction::Create,
+            spec: Some(elynfaahost_node_daemon::runtime::ContainerSpec {
+                id: server_id,
+                image: "ghcr.io/example/game:1".to_owned(),
+                memory_bytes: 512 * 1024 * 1024,
+                cpu_millis: 1000,
+                process_limit: 256,
+                startup_command: Some("./start.sh".to_owned()),
+                environment: Default::default(),
+                ports: vec![],
+            }),
+        };
+        run_command(&create_runtime, &create_command)
+            .await
+            .expect("valid create command should reach the runtime");
+        assert_eq!(create_runtime.creates.load(Ordering::SeqCst), 1);
     }
 }

@@ -8,9 +8,9 @@ The workspace has the Rust panel at `apps/panel`, the node heartbeat daemon at `
 
 - **Panel:** authentication, authorization, API, persistence, coordination, and web UI delivery.
 - **Node daemon:** sends authenticated heartbeats and hosts node-local runtime operations.
-- **Runtime adapter:** a Bollard-backed Docker adapter runs in the daemon and talks to a local Unix socket. It is not yet wired to panel commands or server management APIs.
+- **Runtime adapter:** a Bollard-backed Docker adapter runs in the daemon and talks to a local Unix socket. The node command queue can request container creation and lifecycle operations; customer-facing server management is separate Phase 3 work.
 
-The runtime interface and Docker container configuration/lifecycle adapter exist. Panel-to-node command delivery and workload management are still planned. See [docs/DOCKER.md](docs/DOCKER.md) and the requirements in [docs/PROJECT_SPECIFICATION.md](docs/PROJECT_SPECIFICATION.md).
+The runtime interface, container configuration/lifecycle adapter, and authenticated panel-to-node command delivery exist. Customer-facing workload records and management APIs remain planned. See [docs/DOCKER.md](docs/DOCKER.md) and the requirements in [docs/PROJECT_SPECIFICATION.md](docs/PROJECT_SPECIFICATION.md).
 
 ## Current request path
 

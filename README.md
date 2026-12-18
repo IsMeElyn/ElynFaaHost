@@ -4,7 +4,7 @@ ElynFaaHost is a lightweight game server management platform. Its first mileston
 
 ## Development status
 
-This repository is in Phase 2. See [PROJECT_STATUS.md](PROJECT_STATUS.md), [HANDOVER.md](HANDOVER.md), and [docs/README.md](docs/README.md) before continuing.
+Phase 2 implementation is complete; Phase 3 server management is next. See [PROJECT_STATUS.md](PROJECT_STATUS.md), [HANDOVER.md](HANDOVER.md), and [docs/README.md](docs/README.md) for scope and verification status.
 
 ## Development
 

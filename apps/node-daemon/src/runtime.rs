@@ -8,7 +8,7 @@ use bollard::{
     query_parameters::RemoveContainerOptionsBuilder,
     Docker, API_DEFAULT_VERSION,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -24,7 +24,8 @@ const MAX_STARTUP_BYTES: usize = 4096;
 const MAX_ENV_VARS: usize = 128;
 const MAX_PORTS: usize = 128;
 
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Protocol {
     Tcp,
     Udp,
@@ -39,7 +40,7 @@ impl Protocol {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PortMapping {
     pub bind_address: IpAddr,
     pub host_port: u16,
@@ -47,7 +48,7 @@ pub struct PortMapping {
     pub protocol: Protocol,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ContainerSpec {
     pub id: Uuid,
     pub image: String,
@@ -75,6 +76,7 @@ pub enum ContainerState {
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeCommandAction {
+    Create,
     Start,
     Stop,
     Kill,
@@ -85,6 +87,7 @@ pub struct NodeCommand {
     pub command_id: Uuid,
     pub server_id: Uuid,
     pub action: NodeCommandAction,
+    pub spec: Option<ContainerSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,13 +215,34 @@ impl Runtime for DockerRuntime {
 
     async fn create(&self, spec: &ContainerSpec) -> Result<String, RuntimeError> {
         validate_spec(spec)?;
+        if let Ok(existing) = self
+            .docker
+            .inspect_container(&container_name(spec.id), None)
+            .await
+        {
+            let labels = existing.config.and_then(|config| config.labels);
+            let expected_id = spec.id.to_string();
+            if labels.as_ref().is_some_and(|labels| {
+                labels.get("io.elynfaahost.managed").map(String::as_str) == Some("true")
+                    && labels.get("io.elynfaahost.server-id").map(String::as_str)
+                        == Some(expected_id.as_str())
+            }) {
+                return existing
+                    .id
+                    .ok_or(RuntimeError::OperationFailed("inspect existing container"));
+            }
+            return Err(RuntimeError::OperationFailed(
+                "container name is already in use",
+            ));
+        }
         let data_dir = server_data_dir(&self.server_root, spec.id)?;
         let network_name = network_name(spec.id);
         let labels = HashMap::from([
             ("io.elynfaahost.managed".to_owned(), "true".to_owned()),
             ("io.elynfaahost.server-id".to_owned(), spec.id.to_string()),
         ]);
-        self.docker
+        if self
+            .docker
             .create_network(NetworkCreateRequest {
                 name: network_name.clone(),
                 driver: Some("bridge".to_owned()),
@@ -228,7 +252,25 @@ impl Runtime for DockerRuntime {
                 ..Default::default()
             })
             .await
-            .map_err(|_| RuntimeError::OperationFailed("create isolated server network"))?;
+            .is_err()
+        {
+            let existing = self
+                .docker
+                .inspect_network(&network_name, None)
+                .await
+                .map_err(|_| RuntimeError::OperationFailed("create isolated server network"))?;
+            let expected_id = spec.id.to_string();
+            let matches_server = existing.labels.as_ref().is_some_and(|labels| {
+                labels.get("io.elynfaahost.managed").map(String::as_str) == Some("true")
+                    && labels.get("io.elynfaahost.server-id").map(String::as_str)
+                        == Some(expected_id.as_str())
+            });
+            if !matches_server {
+                return Err(RuntimeError::OperationFailed(
+                    "network name is already in use",
+                ));
+            }
+        }
 
         let body = container_body(spec, &data_dir, &network_name, &self.container_user)?;
         match self

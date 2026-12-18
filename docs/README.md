@@ -1,6 +1,6 @@
 # Documentation
 
-This documentation describes the current Phase 2 heartbeat and local Docker adapter slices, and marks future capabilities as planned. The full product requirements are kept in [PROJECT_SPECIFICATION.md](PROJECT_SPECIFICATION.md).
+Phase 2 implementation includes heartbeat/registration and authenticated container create/lifecycle dispatch. Phase 3 customer-facing server management is next. The full product requirements are kept in [PROJECT_SPECIFICATION.md](PROJECT_SPECIFICATION.md).
 
 - [Installation](INSTALLATION.md) and [quickstart](QUICKSTART.md)
 - [Architecture](ARCHITECTURE.md), [development](DEVELOPMENT.md), and [configuration](CONFIGURATION.md)

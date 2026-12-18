@@ -39,6 +39,7 @@ struct HeartbeatRequest {
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum NodeCommandAction {
+    Create,
     Start,
     Stop,
     Kill,
@@ -47,6 +48,7 @@ enum NodeCommandAction {
 impl NodeCommandAction {
     fn as_str(self) -> &'static str {
         match self {
+            Self::Create => "create",
             Self::Start => "start",
             Self::Stop => "stop",
             Self::Kill => "kill",
@@ -58,6 +60,34 @@ impl NodeCommandAction {
 struct QueueCommandRequest {
     server_id: Uuid,
     action: NodeCommandAction,
+    spec: Option<CreateContainerSpec>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct CreateContainerSpec {
+    id: Uuid,
+    image: String,
+    memory_bytes: u64,
+    cpu_millis: u32,
+    process_limit: u32,
+    startup_command: Option<String>,
+    environment: std::collections::BTreeMap<String, String>,
+    ports: Vec<CreatePortMapping>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct CreatePortMapping {
+    bind_address: std::net::IpAddr,
+    host_port: u16,
+    container_port: u16,
+    protocol: CreateProtocol,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CreateProtocol {
+    Tcp,
+    Udp,
 }
 
 #[derive(Serialize)]
@@ -66,10 +96,22 @@ struct CommandResponse {
 }
 
 #[derive(Serialize)]
+struct CommandStatusResponse {
+    command_id: Uuid,
+    server_id: Uuid,
+    action: String,
+    status: String,
+    error: Option<String>,
+    created_at: String,
+    completed_at: Option<String>,
+}
+
+#[derive(Serialize)]
 struct NodeCommand {
     command_id: Uuid,
     server_id: Uuid,
     action: NodeCommandAction,
+    spec: Option<CreateContainerSpec>,
 }
 
 #[derive(Deserialize)]
@@ -167,6 +209,10 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/nodes/:node_id/commands/:command_id/result",
             post(report_node_command_result),
+        )
+        .route(
+            "/api/v1/nodes/:node_id/commands/:command_id",
+            get(get_node_command_status),
         )
         .route(
             "/api/v1/nodes/:node_id/credentials",
@@ -305,12 +351,33 @@ async fn queue_node_command(
     if active != 1 {
         return Err(ApiError(StatusCode::NOT_FOUND, "active node not found"));
     }
+    let payload = match (request.action, request.spec) {
+        (NodeCommandAction::Create, Some(spec)) if spec.id == request.server_id => {
+            Some(serde_json::to_string(&spec).map_err(|_| {
+                ApiError(StatusCode::BAD_REQUEST, "invalid container specification")
+            })?)
+        }
+        (NodeCommandAction::Create, _) => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "create requires a specification with a matching server_id",
+            ));
+        }
+        (_, Some(_)) => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "only create commands accept a specification",
+            ));
+        }
+        (_, None) => None,
+    };
     let command_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO node_commands (id, node_id, server_id, action) VALUES (?, ?, ?, ?)")
+    sqlx::query("INSERT INTO node_commands (id, node_id, server_id, action, payload) VALUES (?, ?, ?, ?, ?)")
         .bind(command_id.to_string())
         .bind(node_id.to_string())
         .bind(request.server_id.to_string())
         .bind(request.action.as_str())
+        .bind(payload)
         .execute(&state.pool)
         .await
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not queue command"))?;
@@ -325,23 +392,28 @@ async fn poll_node_command(
     let node_id =
         Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
     authorize_node(&state.pool, &headers, node_id).await?;
-    let row = sqlx::query_as::<_, (String, String, String)>(
-        "UPDATE node_commands SET status = 'processing', claimed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = (SELECT id FROM node_commands WHERE node_id = ? AND (status = 'queued' OR (status = 'processing' AND claimed_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-60 seconds'))) ORDER BY created_at, id LIMIT 1) RETURNING id, server_id, action",
+    let row = sqlx::query_as::<_, (String, String, String, Option<String>)>(
+        "UPDATE node_commands SET status = 'processing', claimed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = (SELECT id FROM node_commands WHERE node_id = ? AND (status = 'queued' OR (status = 'processing' AND claimed_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-60 seconds'))) ORDER BY created_at, id LIMIT 1) RETURNING id, server_id, action, payload",
     )
     .bind(node_id.to_string())
     .fetch_optional(&state.pool)
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read command queue"))?;
     let commands = row
-        .and_then(|(id, server_id, action)| {
+        .and_then(|(id, server_id, action, payload)| {
             Some(NodeCommand {
                 command_id: Uuid::parse_str(&id).ok()?,
                 server_id: Uuid::parse_str(&server_id).ok()?,
                 action: match action.as_str() {
+                    "create" => NodeCommandAction::Create,
                     "start" => NodeCommandAction::Start,
                     "stop" => NodeCommandAction::Stop,
                     "kill" => NodeCommandAction::Kill,
                     _ => return None,
+                },
+                spec: match payload {
+                    Some(payload) => Some(serde_json::from_str(&payload).ok()?),
+                    None => None,
                 },
             })
         })
@@ -370,7 +442,7 @@ async fn report_node_command_result(
         "failed"
     };
     let result = sqlx::query(
-        "UPDATE node_commands SET status = ?, error = ?, completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), claimed_at = NULL WHERE id = ? AND node_id = ? AND status = 'processing'",
+        "UPDATE node_commands SET status = ?, error = ?, payload = NULL, completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), claimed_at = NULL WHERE id = ? AND node_id = ? AND status = 'processing'",
     )
     .bind(status)
     .bind(error)
@@ -383,6 +455,38 @@ async fn report_node_command_result(
         return Err(ApiError(StatusCode::CONFLICT, "command is not pending"));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_node_command_status(
+    State(state): State<AppState>,
+    Path((node_id, command_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<CommandStatusResponse>, ApiError> {
+    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    let node_id = Uuid::parse_str(&node_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "command not found"))?;
+    let command_id = Uuid::parse_str(&command_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "command not found"))?;
+    let row = sqlx::query_as::<_, (String, String, String, String, Option<String>, String, Option<String>)>(
+        "SELECT id, server_id, action, status, error, created_at, completed_at FROM node_commands WHERE id = ? AND node_id = ?",
+    )
+    .bind(command_id.to_string())
+    .bind(node_id.to_string())
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read command status"))?
+    .ok_or(ApiError(StatusCode::NOT_FOUND, "command not found"))?;
+    Ok(Json(CommandStatusResponse {
+        command_id: Uuid::parse_str(&row.0)
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid command record"))?,
+        server_id: Uuid::parse_str(&row.1)
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid command record"))?,
+        action: row.2,
+        status: row.3,
+        error: row.4,
+        created_at: row.5,
+        completed_at: row.6,
+    }))
 }
 
 async fn authorize_node(
@@ -493,7 +597,7 @@ async fn revoke_node_credential(
         return Err(ApiError(StatusCode::NOT_FOUND, "active node not found"));
     }
     sqlx::query(
-        "UPDATE node_commands SET status = 'failed', error = 'node revoked', completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), claimed_at = NULL WHERE node_id = ? AND status IN ('queued', 'processing')",
+        "UPDATE node_commands SET status = 'failed', error = 'node revoked', payload = NULL, completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), claimed_at = NULL WHERE node_id = ? AND status IN ('queued', 'processing')",
     )
     .bind(node_id.to_string())
     .execute(&state.pool)
@@ -804,6 +908,15 @@ mod tests {
             .expect("router should respond");
         assert_eq!(reported.status(), StatusCode::NO_CONTENT);
 
+        let status_uri = format!("{commands_uri}/{command_id}");
+        let status_response = app
+            .clone()
+            .oneshot(request("GET", &status_uri, Some(bootstrap), None))
+            .await
+            .expect("router should respond");
+        assert_eq!(status_response.status(), StatusCode::OK);
+        assert_eq!(response_json(status_response).await["status"], "succeeded");
+
         let empty_poll = app
             .clone()
             .oneshot(request("GET", &commands_uri, Some(token), None))
@@ -812,6 +925,7 @@ mod tests {
         assert_eq!(response_json(empty_poll).await, serde_json::json!([]));
 
         let duplicate_result = app
+            .clone()
             .oneshot(request(
                 "POST",
                 &result_uri,
@@ -821,5 +935,34 @@ mod tests {
             .await
             .expect("router should respond");
         assert_eq!(duplicate_result.status(), StatusCode::CONFLICT);
+
+        let create_spec = format!(
+            r#"{{"server_id":"{server_id}","action":"create","spec":{{"id":"{server_id}","image":"ghcr.io/example/game:1","memory_bytes":536870912,"cpu_millis":1000,"process_limit":256,"startup_command":"./start.sh","environment":{{"PORT":"25565"}},"ports":[{{"bind_address":"127.0.0.1","host_port":25565,"container_port":25565,"protocol":"tcp"}}]}}}}"#
+        );
+        let create_queued = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &commands_uri,
+                Some(bootstrap),
+                Some(&create_spec),
+            ))
+            .await
+            .expect("router should respond");
+        assert_eq!(create_queued.status(), StatusCode::ACCEPTED);
+        let create_command_id = response_json(create_queued).await["command_id"]
+            .as_str()
+            .expect("create command id")
+            .to_owned();
+        let create_poll = app
+            .clone()
+            .oneshot(request("GET", &commands_uri, Some(token), None))
+            .await
+            .expect("router should respond");
+        let create_command = response_json(create_poll).await;
+        assert_eq!(create_command[0]["command_id"], create_command_id);
+        assert_eq!(create_command[0]["action"], "create");
+        assert_eq!(create_command[0]["spec"]["id"], server_id.to_string());
+        assert_eq!(create_command[0]["spec"]["image"], "ghcr.io/example/game:1");
     }
 }
