@@ -221,6 +221,12 @@ async fn run_command(
             Ok(())
         }
         NodeCommandAction::Stop => runtime.stop(command.server_id).await.map_err(Into::into),
+        NodeCommandAction::Restart => {
+            if current == ContainerState::Running {
+                runtime.stop(command.server_id).await?;
+            }
+            runtime.start(command.server_id).await.map_err(Into::into)
+        }
         NodeCommandAction::Kill
             if matches!(current, ContainerState::Exited | ContainerState::Dead) =>
         {

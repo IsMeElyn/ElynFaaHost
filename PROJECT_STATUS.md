@@ -1,6 +1,6 @@
 # Project status
 
-**Stage:** Phase 3 — server management next (0.3.0-dev)
+**Stage:** Phase 3 — server management in progress (0.3.0-dev)
 
 ## Completed
 
@@ -29,18 +29,22 @@
 - Code review now prevents stale concurrent credential rotations from replacing a newer credential.
 - Checkpoint `27862a6` is committed and pushed to `origin/feature/node-heartbeat`; it is not merged to `main`.
 - Added a Bollard runtime abstraction with container create and lifecycle methods and hardened configuration: non-root user, dropped capabilities, no-new-privileges, read-only root, per-server data/network, and memory/CPU/PID limits.
-- Added a bootstrap-protected command enqueue API and per-node authenticated polling/result routes with 60-second leases. The daemon executes create/start/stop/kill commands, supports retry-safe create/lifecycle behavior, and reports sanitized outcomes.
+- Added a bootstrap-protected command enqueue API and per-node authenticated polling/result routes with 60-second leases. The daemon executes create/start/stop/restart/kill commands, supports retry-safe create/lifecycle behavior, and reports sanitized outcomes.
 - Added tests for runtime hardening, validation, symlink escape protection, retry safety, command URL construction, queue authorization, leasing, acknowledgment, and duplicate-result rejection. Workspace tests passed (4 panel, 6 daemon).
 - Phase 2 implementation is complete on `feature/docker-runtime`; Docker Engine is unavailable in this environment, so live Engine verification remains pending on a configured node.
+- Added a server database model tied to nodes, operator-protected create/list/detail APIs, server startup/resource configuration, and queued creation on an online node.
+- Added guarded start/stop/restart/kill API transitions; node results update server state transactionally and stale command results cannot replace newer state.
+- Replaced the static dashboard with operator views for node registration, one-time node credentials, server creation/list/detail, resource and startup details, and lifecycle controls.
+- Phase 3 live console, editable configuration after creation, delete/reinstall, and customer accounts/ownership remain outstanding.
 
 ## Known issues / blockers
 
 - Rustup is installed under `~/.cargo/bin`, which is not in this agent shell's `PATH`; commands work when that directory is prepended.
 - Installer currently performs diagnostics only; it does not install software or modify the host.
 - Frontend server/node/metrics/activity data remains empty preview content.
-- Customer-facing server records/listing/configuration UI, image policy, file access, monitoring, and offline detection are not implemented; these belong to later phases.
-- Docker Engine create/start/stop/kill has not been exercised against a live Engine in this environment.
+- Live console, post-creation configuration editing, deletion/reinstall, file access, monitoring, and customer accounts/ownership are not implemented yet.
+- Docker Engine create/start/stop/restart/kill has not been exercised against a live Engine in this environment.
 
 ## Next task
 
-Begin Phase 3: customer-facing server records, creation/listing, detail and lifecycle UI, and startup configuration. On a node with Docker Engine, run the documented create/start/stop/kill verification checklist before release.
+Continue Phase 3 with live console streaming and safe post-creation configuration updates. Then verify create/start/stop/restart/kill against a configured Docker Engine.

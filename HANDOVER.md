@@ -2,7 +2,7 @@
 
 ## Current state
 
-Phase 1 and the Phase 2 implementation are complete. The current branch `feature/docker-runtime` includes the Bollard Docker adapter, container creation, hardened resource settings, and authenticated queued create/start/stop/kill dispatch. All workspace tests/checks pass. No live Docker Engine is available here; perform live Engine verification on a configured node. Next work is Phase 3 customer-facing server records and management UI.
+Phase 1 and the Phase 2 implementation are complete. Phase 3 is in progress on `feature/docker-runtime`: server records, create/list/detail APIs, startup/resource configuration, guarded start/stop/restart/kill, and operator dashboard are implemented. Latest `cargo check`, Clippy, Svelte check, and frontend build pass; rerun workspace tests before merging. Live console and configuration editing remain. No live Docker Engine is available here; perform live Engine verification on a configured node.
 
 ## Layout
 
@@ -40,7 +40,7 @@ Node protocol tests passed (4 panel tests); daemon tests passed (3 URL/lifecycle
 
 ## Next steps
 
-1. Implement Phase 3 server records, customer-facing creation/listing/detail, and startup configuration.
-2. Verify create/start/stop/kill against a real Docker Engine; it is absent in this environment.
+1. Add live console streaming and safe post-creation configuration updates.
+2. Verify create/start/stop/restart/kill against a real Docker Engine; it is absent in this environment.
 3. Add monitoring/offline detection in the appropriate later phase.
-4. Expand installer diagnostics tests before any host-changing installation behavior.
+4. Expand installer diagnostics before any host-changing installation behavior.

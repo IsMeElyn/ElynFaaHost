@@ -79,6 +79,7 @@ pub enum NodeCommandAction {
     Create,
     Start,
     Stop,
+    Restart,
     Kill,
 }
 

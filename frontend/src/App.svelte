@@ -1,24 +1,235 @@
 <script lang="ts">
   import { onMount } from 'svelte';
 
-  const sections = ['Overview', 'Servers', 'Nodes', 'Monitoring', 'Backups', 'Schedules', 'Audit Logs', 'Settings'];
   type HealthResponse = { status: 'ok' | 'degraded'; database: 'ok' | 'error' };
+  type NodeSummary = { node_id: string; name: string; status: string; last_seen_at: string | null };
+  type ServerSummary = {
+    id: string;
+    node_id: string;
+    name: string;
+    image: string;
+    status: string;
+    memory_bytes: number;
+    cpu_millis: number;
+    process_limit: number;
+    last_error: string | null;
+    created_at: string;
+  };
+  type ServerDetail = ServerSummary & {
+    startup_command: string | null;
+    environment: Record<string, string>;
+    ports: Array<{ bind_address: string; host_port: number; container_port: number; protocol: 'tcp' | 'udp' }>;
+  };
+  type NodeCredential = { node_id: string; name: string; token: string };
+  type Page = 'overview' | 'servers' | 'nodes';
+  const navItems: Array<{ id: Page; label: string; icon: string }> = [
+    { id: 'overview', label: 'Overview', icon: '◫' },
+    { id: 'servers', label: 'Servers', icon: '▣' },
+    { id: 'nodes', label: 'Nodes', icon: '⌘' }
+  ];
+
   let health: HealthResponse | null = null;
   let healthError = false;
+  let bootstrapToken = '';
+  let connected = false;
+  let nodes: NodeSummary[] = [];
+  let servers: ServerSummary[] = [];
+  let selectedServerId = '';
+  let selectedServer: ServerDetail | null = null;
+  let activePage: Page = 'overview';
+  let adminError = '';
+  let adminNotice = '';
+  let loading = false;
+  let showCreateServer = false;
+  let showRegisterNode = false;
+  let newNodeName = '';
+  let newNodeCredential: NodeCredential | null = null;
+  let serverForm = {
+    name: '',
+    node_id: '',
+    image: 'itzg/minecraft-server:latest',
+    memory_mb: 1024,
+    cpu_millis: 1000,
+    process_limit: 256,
+    startup_command: '',
+    env_key: '',
+    env_value: '',
+    host_port: 25565,
+    container_port: 25565,
+    protocol: 'tcp' as 'tcp' | 'udp'
+  };
 
-  onMount(async () => {
-    try {
-      const response = await fetch('/api/v1/health');
-      if (!response.ok) throw new Error(`Health request failed (${response.status})`);
-      health = await response.json();
-    } catch {
-      healthError = true;
+  $: selectedSummary = servers.find((server) => server.id === selectedServerId) ?? null;
+
+  async function adminFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const response = await fetch(path, {
+      ...init,
+      headers: {
+        authorization: `Bearer ${bootstrapToken}`,
+        ...(init.body ? { 'content-type': 'application/json' } : {}),
+        ...init.headers
+      }
+    });
+    const body = response.status === 204 ? undefined : await response.json();
+    if (!response.ok) throw new Error(body?.error ?? `Request failed (${response.status})`);
+    return body as T;
+  }
+
+  async function connectAdmin() {
+    adminError = '';
+    adminNotice = '';
+    if (bootstrapToken.trim().length < 32) {
+      adminError = 'Masukkan bootstrap token yang valid (minimal 32 karakter).';
+      connected = false;
+      return;
     }
+    try {
+      if (!(await loadAdminData())) {
+        connected = false;
+        return;
+      }
+      connected = true;
+      adminNotice = 'Terhubung ke panel. Token hanya disimpan di memori halaman ini.';
+    } catch (error) {
+      connected = false;
+      adminError = error instanceof Error ? error.message : 'Tidak dapat terhubung ke panel.';
+    }
+  }
+
+  async function loadAdminData(): Promise<boolean> {
+    if (!bootstrapToken) return false;
+    loading = true;
+    try {
+      const [nodeRows, serverRows] = await Promise.all([
+        adminFetch<NodeSummary[]>('/api/v1/nodes'),
+        adminFetch<ServerSummary[]>('/api/v1/servers')
+      ]);
+      nodes = nodeRows;
+      servers = serverRows;
+      if (!serverForm.node_id && nodes.length) serverForm.node_id = nodes[0].node_id;
+      if (selectedServerId && servers.some((server) => server.id === selectedServerId)) {
+        selectedServer = await adminFetch<ServerDetail>(`/api/v1/servers/${selectedServerId}`);
+      } else if (selectedServerId) {
+        selectedServerId = '';
+        selectedServer = null;
+      }
+      adminError = '';
+      return true;
+    } catch (error) {
+      adminError = error instanceof Error ? error.message : 'Gagal memuat data panel.';
+      return false;
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function registerNode(event: SubmitEvent) {
+    event.preventDefault();
+    try {
+      newNodeCredential = await adminFetch<NodeCredential>('/api/v1/nodes', {
+        method: 'POST',
+        body: JSON.stringify({ name: newNodeName })
+      });
+      newNodeName = '';
+      adminNotice = 'Node terdaftar. Salin token daemon sekarang; token hanya ditampilkan sekali.';
+      await loadAdminData();
+    } catch (error) {
+      adminError = error instanceof Error ? error.message : 'Gagal mendaftarkan node.';
+    }
+  }
+
+  async function createServer(event: SubmitEvent) {
+    event.preventDefault();
+    if (!serverForm.node_id) {
+      adminError = 'Daftarkan node terlebih dahulu.';
+      return;
+    }
+    const environment: Record<string, string> = {};
+    if (serverForm.env_key.trim()) environment[serverForm.env_key.trim()] = serverForm.env_value;
+    try {
+      const response = await adminFetch<{ server: ServerSummary; command_id: string }>('/api/v1/servers', {
+        method: 'POST',
+        body: JSON.stringify({
+          node_id: serverForm.node_id,
+          name: serverForm.name,
+          image: serverForm.image,
+          memory_bytes: Math.round(serverForm.memory_mb * 1024 * 1024),
+          cpu_millis: Number(serverForm.cpu_millis),
+          process_limit: Number(serverForm.process_limit),
+          startup_command: serverForm.startup_command || null,
+          environment,
+          ports: [{
+            bind_address: '0.0.0.0',
+            host_port: Number(serverForm.host_port),
+            container_port: Number(serverForm.container_port),
+            protocol: serverForm.protocol
+          }]
+        })
+      });
+      selectedServerId = response.server.id;
+      showCreateServer = false;
+      activePage = 'servers';
+      adminNotice = 'Server dibuat; node sedang memproses pembuatan container.';
+      serverForm.name = '';
+      await loadAdminData();
+    } catch (error) {
+      adminError = error instanceof Error ? error.message : 'Gagal membuat server.';
+    }
+  }
+
+  async function openServer(server: ServerSummary) {
+    selectedServerId = server.id;
+    try {
+      selectedServer = await adminFetch<ServerDetail>(`/api/v1/servers/${server.id}`);
+      activePage = 'servers';
+    } catch (error) {
+      adminError = error instanceof Error ? error.message : 'Gagal membuka server.';
+    }
+  }
+
+  async function powerServer(action: 'start' | 'stop' | 'restart' | 'kill') {
+    if (!selectedServer) return;
+    if (action === 'kill' && !window.confirm(`Kill container ${selectedServer.name}?`)) return;
+    try {
+      await adminFetch(`/api/v1/servers/${selectedServer.id}/power`, {
+        method: 'POST',
+        body: JSON.stringify({ action })
+      });
+      adminNotice = `Perintah ${action} dikirim ke node.`;
+      await loadAdminData();
+    } catch (error) {
+      adminError = error instanceof Error ? error.message : 'Perintah lifecycle gagal.';
+    }
+  }
+
+  function forgetAdminSession() {
+    bootstrapToken = '';
+    connected = false;
+    nodes = [];
+    servers = [];
+    selectedServer = null;
+    selectedServerId = '';
+    newNodeCredential = null;
+    adminNotice = '';
+    adminError = '';
+  }
+
+  onMount(() => {
+    fetch('/api/v1/health')
+      .then(async (response) => {
+        if (!response.ok) throw new Error('health');
+        health = await response.json();
+      })
+      .catch(() => (healthError = true));
+    const refreshTimer = setInterval(() => {
+      if (connected && !loading) void loadAdminData();
+    }, 5000);
+    return () => clearInterval(refreshTimer);
   });
 </script>
 
 <svelte:head>
-  <title>Overview · ElynFaaHost</title>
+  <title>{activePage === 'overview' ? 'Overview' : activePage === 'servers' ? 'Servers' : 'Nodes'} · ElynFaaHost</title>
 </svelte:head>
 
 <div class="layout">
@@ -26,32 +237,97 @@
     <a class="brand" href="/" aria-label="ElynFaaHost home"><span class="brand-mark">E</span><span>ElynFaaHost</span></a>
     <div class="workspace"><span class="eyebrow">WORKSPACE</span><span class="workspace-name">Local panel</span><span class="online-dot"></span></div>
     <nav aria-label="Main navigation">
-      {#each sections as section, i}
-        <div class="nav-item" class:active={i === 0} aria-current={i === 0 ? 'page' : undefined} title={i === 0 ? undefined : 'Planned for a later milestone'}>{#if i === 0}<span class="nav-icon">◫</span>{:else}<span class="nav-icon">·</span>{/if}{section}</div>
+      {#each navItems as item}
+        <button class="nav-item" class:active={activePage === item.id} on:click={() => (activePage = item.id)}><span class="nav-icon">{item.icon}</span>{item.label}</button>
       {/each}
+      <div class="nav-item muted-nav" title="Planned for later phases"><span class="nav-icon">·</span>Monitoring</div>
     </nav>
-    <div class="sidebar-footer"><span class="avatar">EF</span><span class="user"><strong>Administrator</strong><small>Local development</small></span><span class="more">···</span></div>
+    <div class="sidebar-footer"><span class="avatar">EF</span><span class="user"><strong>Administrator</strong><small>{connected ? 'Panel connected' : 'Local development'}</small></span><button class="more" on:click={forgetAdminSession} title="Forget admin token">···</button></div>
   </aside>
 
   <main>
-    <header class="topbar"><div class="breadcrumbs">Workspace <span>/</span> Overview</div><button class="search" aria-label="Search" disabled title="Search is planned for a later milestone">⌕ <span>Search</span><kbd>Ctrl K</kbd></button><button class="icon-button" aria-label="Notifications" disabled title="Notifications are planned for a later milestone">♧</button></header>
+    <header class="topbar"><div class="breadcrumbs">Workspace <span>/</span> {activePage[0].toUpperCase() + activePage.slice(1)}</div><div class="topbar-health"><i class:up={health?.status === 'ok'} class:down={healthError || health?.status === 'degraded'}></i>{#if healthError}API unavailable{:else if health}API {health.status} · DB {health.database}{:else}Connecting…{/if}</div></header>
     <div class="content">
-      <div class="page-heading"><div><div class="eyebrow">SYSTEM OVERVIEW</div><h1>Overview</h1><p class="subheading">Monitor your game server infrastructure.</p></div><div class="heading-actions"><span class="refresh-label"><i class:up={health?.status === 'ok'} class:down={healthError || health?.status === 'degraded'}></i>{#if healthError}API unavailable{:else if health}API {health.status} · DB {health.database}{:else}Connecting to API…{/if}</span><button class="primary-button" disabled title="Server provisioning is planned for a later milestone">＋ Create server</button></div></div>
+      <div class="admin-connect panel">
+        <div><strong>Admin access</strong><p>Gunakan bootstrap token panel untuk mengelola node dan server. Token hanya berada di memori halaman.</p></div>
+        <form class="connect-form" on:submit|preventDefault={connectAdmin}>
+          <input type="password" autocomplete="off" bind:value={bootstrapToken} placeholder="Bootstrap token" aria-label="Bootstrap token" />
+          <button class="primary-button" type="submit">{connected ? 'Refresh' : 'Connect'}</button>
+          {#if connected}<button class="quiet-button" type="button" on:click={forgetAdminSession}>Disconnect</button>{/if}
+        </form>
+      </div>
+      {#if adminError}<div class="notice error" role="alert">{adminError}</div>{/if}
+      {#if adminNotice}<div class="notice" role="status">{adminNotice}</div>{/if}
 
-      <section class="stats" aria-label="Server summary">
-        <article class="stat-card"><div class="stat-title">Total servers <span>↗</span></div><strong>—</strong><small>No servers yet</small></article>
-        <article class="stat-card"><div class="stat-title">Running <span class="green">●</span></div><strong>—</strong><small>Across all nodes</small></article>
-        <article class="stat-card"><div class="stat-title">CPU usage <span>⌁</span></div><strong>—</strong><small>Node metrics unavailable</small></article>
-        <article class="stat-card"><div class="stat-title">Memory <span>▤</span></div><strong>—</strong><small>Node metrics unavailable</small></article>
-      </section>
-
-      <div class="section-row"><h2>Infrastructure</h2><span class="muted">Updated just now</span></div>
-      <section class="panels">
-        <article class="panel node-panel"><div class="panel-heading"><div><h3>Nodes</h3><p>Infrastructure health</p></div><button class="quiet-button" disabled>View all <span>→</span></button></div><div class="empty-state"><div class="empty-icon">⌘</div><strong>No nodes registered</strong><p>Register a node to start managing game servers.</p></div></article>
-        <article class="panel"><div class="panel-heading"><div><h3>Resource usage</h3><p>Across all nodes</p></div><span class="muted">Last hour⌄</span></div><div class="chart-empty"><div class="chart-lines"></div><span>Metrics will appear when a node is connected.</span></div><div class="legend"><span><i class="blue"></i>CPU</span><span><i class="purple"></i>Memory</span></div></article>
-      </section>
-      <section class="panel activity"><div class="panel-heading"><div><h3>Recent activity</h3><p>Latest events across your infrastructure</p></div><button class="quiet-button" disabled>View logs <span>→</span></button></div><div class="activity-empty">No recent activity</div></section>
-      <footer>ELY N FAA HOST <span>·</span> FOUNDATION PREVIEW</footer>
+      {#if activePage === 'overview'}
+        <div class="page-heading"><div><div class="eyebrow">SYSTEM OVERVIEW</div><h1>Overview</h1><p class="subheading">Node and server operations</p></div><div class="heading-actions"><button class="primary-button" disabled={!connected} on:click={() => (showCreateServer = true)}>＋ Create server</button></div></div>
+        <section class="stats" aria-label="Server summary">
+          <article class="stat-card"><div class="stat-title">Total servers</div><strong>{connected ? servers.length : '—'}</strong><small>Registered in panel</small></article>
+          <article class="stat-card"><div class="stat-title">Running</div><strong>{connected ? servers.filter((server) => server.status === 'running').length : '—'}</strong><small>Across all nodes</small></article>
+          <article class="stat-card"><div class="stat-title">Online nodes</div><strong>{connected ? nodes.filter((node) => node.status === 'online').length : '—'}</strong><small>Heartbeat status</small></article>
+          <article class="stat-card"><div class="stat-title">Other states</div><strong>{connected ? servers.filter((server) => server.status !== 'running').length : '—'}</strong><small>Installing, offline, or error</small></article>
+        </section>
+        <div class="section-row"><h2>Servers</h2><button class="quiet-button" on:click={() => (activePage = 'servers')}>View all →</button></div>
+        {#if !connected}<article class="panel empty-state"><strong>Connect with the bootstrap token</strong><p>Admin access is required to load node and server data.</p></article>
+        {:else if servers.length === 0}<article class="panel empty-state"><strong>No servers yet</strong><p>Register an online node, then create a server.</p></article>
+        {:else}<section class="server-list panel">{#each servers.slice(0, 5) as server}<button class="server-row" on:click={() => openServer(server)}><span><strong>{server.name}</strong><small>{server.image}</small></span><span class="status-pill" class:running={server.status === 'running'}>{server.status}</span></button>{/each}</section>{/if}
+      {:else if activePage === 'servers'}
+        <div class="page-heading"><div><div class="eyebrow">SERVER MANAGEMENT</div><h1>Servers</h1><p class="subheading">Create and control node workloads.</p></div><button class="primary-button" disabled={!connected || nodes.every((node) => node.status !== 'online')} on:click={() => (showCreateServer = true)}>＋ Create server</button></div>
+        {#if !connected}<article class="panel empty-state"><strong>Connect with the bootstrap token</strong><p>Authenticate to list servers and issue lifecycle commands.</p></article>
+        {:else if servers.length === 0}<article class="panel empty-state"><strong>No servers yet</strong><p>Use Create server to provision a container on an online node.</p></article>
+        {:else}
+          <section class="server-layout">
+            <article class="panel server-list">{#each servers as server}<button class="server-row" class:selected={selectedServerId === server.id} on:click={() => openServer(server)}><span><strong>{server.name}</strong><small>{server.image}</small></span><span class="status-pill" class:running={server.status === 'running'}>{server.status}</span></button>{/each}</article>
+            {#if selectedServer}
+              <article class="panel server-detail">
+                <div class="panel-heading"><div><h3>{selectedServer.name}</h3><p>{selectedServer.id}</p></div><span class="status-pill" class:running={selectedServer.status === 'running'}>{selectedServer.status}</span></div>
+                <dl><dt>Node</dt><dd>{nodes.find((node) => node.node_id === selectedServer?.node_id)?.name ?? selectedServer.node_id}</dd><dt>Image</dt><dd>{selectedServer.image}</dd><dt>Memory</dt><dd>{Math.round(selectedServer.memory_bytes / 1024 / 1024)} MB</dd><dt>CPU</dt><dd>{selectedServer.cpu_millis} millicores</dd><dt>Process limit</dt><dd>{selectedServer.process_limit}</dd><dt>Startup</dt><dd>{selectedServer.startup_command ?? 'Image default'}</dd><dt>Ports</dt><dd>{selectedServer.ports.map((port) => `${port.host_port} → ${port.container_port}/${port.protocol}`).join(', ') || 'None'}</dd></dl>
+                {#if selectedServer.last_error}<div class="notice error">{selectedServer.last_error}</div>{/if}
+                <div class="power-actions"><button class="primary-button" disabled={selectedServer.status !== 'offline' && selectedServer.status !== 'error'} on:click={() => powerServer('start')}>Start</button><button class="quiet-button bordered" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('restart')}>Restart</button><button class="quiet-button bordered" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('stop')}>Stop</button><button class="danger-button" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('kill')}>Kill</button></div>
+              </article>
+            {/if}
+          </section>
+        {/if}
+      {:else}
+        <div class="page-heading"><div><div class="eyebrow">INFRASTRUCTURE</div><h1>Nodes</h1><p class="subheading">Provision and check connected node daemons.</p></div><button class="primary-button" disabled={!connected} on:click={() => (showRegisterNode = true)}>＋ Register node</button></div>
+        {#if !connected}<article class="panel empty-state"><strong>Connect with the bootstrap token</strong><p>Admin access is required to provision nodes.</p></article>
+        {:else if nodes.length === 0}<article class="panel empty-state"><strong>No nodes registered</strong><p>Register a node and configure its one-time credential on the daemon.</p></article>
+        {:else}<section class="panel server-list">{#each nodes as node}<div class="server-row"><span><strong>{node.name}</strong><small>{node.node_id}{node.last_seen_at ? ` · seen ${node.last_seen_at}` : ''}</small></span><span class="status-pill" class:running={node.status === 'online'}>{node.status}</span></div>{/each}</section>{/if}
+        {#if newNodeCredential}<article class="panel credential-panel"><div><h3>Node token · shown once</h3><p>Set ELYNS_NODE_ID and ELYNS_NODE_TOKEN on the node daemon.</p></div><label>Node ID<input readonly value={newNodeCredential.node_id} /></label><label>Token<input readonly value={newNodeCredential.token} /></label><button class="quiet-button" on:click={() => (newNodeCredential = null)}>Dismiss</button></article>{/if}
+      {/if}
+      <footer>ELY N FAA HOST <span>·</span> PHASE 3 PREVIEW</footer>
     </div>
   </main>
 </div>
+
+{#if showCreateServer}
+  <div class="modal-backdrop" role="presentation" on:click={(event) => event.target === event.currentTarget && (showCreateServer = false)}>
+    <section class="modal panel" role="dialog" aria-modal="true" aria-labelledby="create-server-title">
+      <div class="panel-heading"><div><h3 id="create-server-title">Create server</h3><p>Creates a constrained container on an online node.</p></div><button class="quiet-button" on:click={() => (showCreateServer = false)}>Close</button></div>
+      <form class="form-grid" on:submit={createServer}>
+        <label>Server name<input required maxlength="128" bind:value={serverForm.name} placeholder="survival-01" /></label>
+        <label>Online node<select required bind:value={serverForm.node_id}>{#each nodes.filter((node) => node.status === 'online') as node}<option value={node.node_id}>{node.name}</option>{/each}</select></label>
+        <label class="span-two">Docker image<input required bind:value={serverForm.image} placeholder="registry/image:tag" /></label>
+        <label>Memory (MB)<input type="number" min="64" max="1048576" required bind:value={serverForm.memory_mb} /></label>
+        <label>CPU (millicores)<input type="number" min="100" max="64000" required bind:value={serverForm.cpu_millis} /></label>
+        <label>Process limit<input type="number" min="1" max="65535" required bind:value={serverForm.process_limit} /></label>
+        <label>Startup command<input bind:value={serverForm.startup_command} placeholder="Use image default" /></label>
+        <label>Environment key<input bind:value={serverForm.env_key} placeholder="SERVER_PORT" /></label>
+        <label>Environment value<input bind:value={serverForm.env_value} /></label>
+        <label>Host port<input type="number" min="1" max="65535" bind:value={serverForm.host_port} /></label>
+        <label>Container port<input type="number" min="1" max="65535" bind:value={serverForm.container_port} /></label>
+        <label>Protocol<select bind:value={serverForm.protocol}><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+        <div class="span-two modal-actions"><button class="quiet-button bordered" type="button" on:click={() => (showCreateServer = false)}>Cancel</button><button class="primary-button" type="submit">Create and queue</button></div>
+      </form>
+    </section>
+  </div>
+{/if}
+
+{#if showRegisterNode}
+  <div class="modal-backdrop" role="presentation" on:click={(event) => event.target === event.currentTarget && (showRegisterNode = false)}>
+    <section class="modal panel compact-modal" role="dialog" aria-modal="true" aria-labelledby="register-node-title">
+      <div class="panel-heading"><div><h3 id="register-node-title">Register node</h3><p>A new node token is returned once.</p></div><button class="quiet-button" on:click={() => (showRegisterNode = false)}>Close</button></div>
+      <form class="form-grid" on:submit={registerNode}><label class="span-two">Node name<input required maxlength="128" bind:value={newNodeName} placeholder="node-01" /></label><div class="span-two modal-actions"><button class="quiet-button bordered" type="button" on:click={() => (showRegisterNode = false)}>Cancel</button><button class="primary-button" type="submit">Register</button></div></form>
+    </section>
+  </div>
+{/if}

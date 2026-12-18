@@ -17,6 +17,26 @@ Node administration routes require `Authorization: Bearer <ELYNS_BOOTSTRAP_TOKEN
 
 `POST /api/v1/nodes/{node_id}/heartbeat` requires the per-node bearer token and JSON `{"protocol_version":1}`. Success is `204 No Content`; the panel records `last_seen_at` and marks that node `online`. Unknown, revoked, or invalid credentials receive `401`.
 
-`POST /api/v1/nodes/{node_id}/commands` is operator/bootstrap-token protected. Lifecycle actions accept `{"server_id":"<uuid>","action":"start|stop|kill"}`. Container creation accepts `{"server_id":"<uuid>","action":"create","spec":{"id":"<same uuid>","image":"registry/image:tag","memory_bytes":536870912,"cpu_millis":1000,"process_limit":256,"startup_command":"./start.sh","environment":{},"ports":[]}}`. It queues a command and returns `202` with `command_id`. `GET` on that route requires the node bearer token and returns at most one leased command. The lease expires after 60 seconds so a daemon restart can retry it. `POST /api/v1/nodes/{node_id}/commands/{command_id}/result` reports `{"succeeded":true}` or `{"succeeded":false,"error":"..."}`; only the matching authenticated node can acknowledge its command. The queued create payload is cleared after completion or revocation. `GET /api/v1/nodes/{node_id}/commands/{command_id}` returns command status to the bootstrap-token operator. Revoking a node fails its queued commands. These operator-only endpoints do not yet create customer-facing server records; that API/UI flow is Phase 3.
+## Server management
+
+These initial operator routes require the bootstrap bearer token; user accounts and ownership checks are a later phase. `GET /api/v1/servers` lists server summaries. `GET /api/v1/servers/{server_id}` returns resource and startup configuration. `POST /api/v1/servers` creates a server record and queues container creation on an online node. Example body:
+
+```json
+{
+  "node_id": "<node-uuid>",
+  "name": "survival",
+  "image": "itzg/minecraft-server:latest",
+  "memory_bytes": 1073741824,
+  "cpu_millis": 1000,
+  "process_limit": 256,
+  "startup_command": null,
+  "environment": {"EULA": "TRUE"},
+  "ports": [{"bind_address": "0.0.0.0", "host_port": 25565, "container_port": 25565, "protocol": "tcp"}]
+}
+```
+
+Creation returns `202 Accepted` with the server record in `installing` state and its command ID. `POST /api/v1/servers/{server_id}/power` accepts `{"action":"start|stop|restart|kill"}` and returns `202`. Start is allowed from `offline`/`error`; stop, restart, and kill are allowed from `running`. Commands require the assigned node to be online. Results update server states to `offline`, `running`, or `error`; state changes are guarded by the current command ID so an older result cannot overwrite a newer action.
+
+Node command delivery uses `GET /api/v1/nodes/{node_id}/commands` with the node bearer token. It leases at most one command for 60 seconds. `POST /api/v1/nodes/{node_id}/commands/{command_id}/result` reports `{"succeeded":true}` or `{"succeeded":false,"error":"..."}`; only the matching authenticated node can acknowledge it. The queued create payload is cleared after completion or revocation. `GET /api/v1/nodes/{node_id}/commands/{command_id}` returns command status to the bootstrap-token operator. Revoking a node fails its queued commands.
 
 New credentials are 256-bit random values shown only in the create/rotate response. The panel stores only their SHA-256 digests. Never log or commit returned tokens. The daemon requires HTTPS for remote panel URLs and permits HTTP only for loopback development. User authentication, RBAC, rate limiting, audit logging, and OpenAPI generation remain future work; protect the bootstrap routes behind TLS and network controls.
