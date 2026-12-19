@@ -16,6 +16,7 @@
 ## Current limitations
 
 - The system installer has not yet been exercised on a clean supported VM; only syntax and dry-run have been validated.
+- Release installation build is serialized to one Cargo job with incremental/LTO disabled to reduce LLVM compiler crashes and memory pressure; failed clean checkouts can be resumed.
 - No automated upgrade/rollback command.
 - Docker Engine is unavailable in the current environment, so real container lifecycle and node enrollment remain unverified here.
 - MySQL/MariaDB provisioning is optional and was not exercised against a live database service.

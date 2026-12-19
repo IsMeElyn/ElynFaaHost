@@ -11,6 +11,7 @@ Checks run during this milestone:
 - `bash scripts/smoke-test.sh`: passed through panel health/migrations, admin setup, login, session and scoped API token use, scope denial, and immediate revocation.
 - `bash scripts/install.sh --dry-run` (with and without `--skip-docker`), shell syntax, Cargo check, Svelte check/build, and static-dashboard smoke check passed.
 - `cargo build --release --workspace` passed; release panel binary passed the full disposable smoke flow.
+- Installer release builds now serialize Cargo jobs and resume a clean checkout after compiler failure; the serial release command passed here.
 - `npm run check` and `npm run build` in `frontend/`: passed on the preceding milestone.
 
 ## Installation

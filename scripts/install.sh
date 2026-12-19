@@ -9,6 +9,7 @@ PANEL_PORT="${ELYNS_PORT:-8080}"
 DRY_RUN=0
 SKIP_DOCKER=0
 ASSUME_YES=0
+REUSE_CHECKOUT=0
 
 usage() {
   cat <<'EOF'
@@ -93,7 +94,14 @@ fi
 
 ((EUID == 0)) || fail "run as root (for example: sudo bash install.sh)"
 command -v apt-get >/dev/null || fail "apt-get is required on supported distributions"
-[[ ! -e "$PREFIX" ]] || fail "$PREFIX already exists; installer will not overwrite an existing checkout"
+if [[ -e "$PREFIX" ]]; then
+  [[ -d "$PREFIX/.git" ]] || fail "$PREFIX exists and is not an ElynFaaHost Git checkout"
+  [[ "$(git -C "$PREFIX" remote get-url origin 2>/dev/null || true)" == "$REPO_URL" ]] || fail "$PREFIX belongs to a different Git remote"
+  [[ "$(git -C "$PREFIX" status --porcelain)" == "" ]] || fail "$PREFIX has local changes; refusing to overwrite them"
+  current_ref="$(git -C "$PREFIX" branch --show-current)"
+  [[ "$current_ref" == "$INSTALL_REF" ]] || fail "$PREFIX is on ref '$current_ref', expected '$INSTALL_REF'"
+  REUSE_CHECKOUT=1
+fi
 systemctl list-unit-files elynfaahost-panel.service >/dev/null 2>&1 && fail "an ElynFaaHost panel service already exists"
 systemctl list-unit-files elynfaahost-node.service >/dev/null 2>&1 && fail "an ElynFaaHost node service already exists"
 for existing_path in /var/lib/elynfaahost /etc/elynfaahost/panel.env /etc/elynfaahost/node.env /usr/local/bin/elynfaahost-panel /usr/local/bin/elynfaahost-node-daemon; do
@@ -117,10 +125,10 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 log "Installing OS build/runtime dependencies"
-apt-get update
+apt-get -o Acquire::Retries=3 update
 packages=(ca-certificates curl git build-essential pkg-config libssl-dev nodejs npm python3)
 if ((SKIP_DOCKER == 0)) && ! command -v docker >/dev/null 2>&1; then packages+=(docker.io); fi
-apt-get install -y "${packages[@]}"
+apt-get install -y -o Acquire::Retries=3 "${packages[@]}"
 
 if ! command -v rustup >/dev/null 2>&1; then
   log "Installing Rustup stable toolchain"
@@ -131,10 +139,16 @@ rustup toolchain install stable --profile minimal
 rustup default stable
 
 machine_arch="$(uname -m)"
-log "Fetching ${REPO_URL} (${INSTALL_REF})"
-git clone --depth 1 --branch "$INSTALL_REF" "$REPO_URL" "$PREFIX"
-log "Building Rust services and frontend"
-(cd "$PREFIX" && cargo build --release --workspace)
+if ((REUSE_CHECKOUT)); then
+  log "Resuming clean checkout at ${PREFIX}; fetching latest ${INSTALL_REF}"
+  git -C "$PREFIX" fetch --depth 1 origin "$INSTALL_REF"
+  git -C "$PREFIX" checkout -B "$INSTALL_REF" FETCH_HEAD
+else
+  log "Fetching ${REPO_URL} (${INSTALL_REF})"
+  git clone --depth 1 --branch "$INSTALL_REF" "$REPO_URL" "$PREFIX"
+fi
+log "Building Rust services and frontend (single Cargo job to limit memory use)"
+(cd "$PREFIX" && CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=false cargo build --release --workspace -j 1)
 (cd "$PREFIX/frontend" && npm ci && npm run check && npm run build)
 
 install -o root -g root -m 0755 "$PREFIX/target/release/elynfaahost-panel" /usr/local/bin/elynfaahost-panel

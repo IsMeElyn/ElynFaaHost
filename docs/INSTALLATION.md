@@ -2,7 +2,7 @@
 
 ## Automated single-host installation
 
-The installer supports Ubuntu 22.04/24.04, Pop!_OS 22.04/24.04, and Debian 12 on x86_64/aarch64 with systemd. It installs build dependencies, Rust stable, Node.js/npm, Docker Engine (`docker.io`), builds the panel/dashboard/node daemon from this repository, creates separate restricted service users, installs systemd services, provisions a local node, and prints a one-time bootstrap token. It binds the panel to loopback by default.
+The installer supports Ubuntu 22.04/24.04, Pop!_OS 22.04/24.04, and Debian 12 on x86_64/aarch64 with systemd. It installs build dependencies, Rust stable, Node.js/npm, Docker Engine (`docker.io`) when needed, builds the panel/dashboard/node daemon from this repository using one Cargo job to limit memory use, creates separate restricted service users, installs systemd services, provisions a local node, and prints a one-time bootstrap token. It binds the panel to loopback by default. If a build fails, a rerun can resume a clean installer-created checkout at `/opt/elynfaahost` without overwriting local changes.
 
 From a cloned checkout, inspect the plan first, then install as root:
 
