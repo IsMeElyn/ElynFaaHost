@@ -612,12 +612,39 @@ async fn run_file_command(
                     "archive destination is missing",
                 ),
             )?;
-            if let Some(id) = destination.strip_prefix("backup:") {
+            if let Some(spec) = destination.strip_prefix("backup:") {
+                let mut parts = spec.split(':');
+                let id = parts.next().unwrap_or_default();
+                let retention_count =
+                    parts
+                        .next()
+                        .map(str::parse::<usize>)
+                        .transpose()
+                        .map_err(|_| {
+                            elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                                "invalid backup retention count",
+                            )
+                        })?;
+                if parts.next().is_some()
+                    || retention_count.is_some_and(|count| !(1..=100).contains(&count))
+                {
+                    return Err(elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
+                        "invalid backup retention count",
+                    )
+                    .into());
+                }
                 let backup = backups.create(&files, id).map_err(|_| {
                     elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
                         "create server backup",
                     )
                 })?;
+                if let Some(retention_count) = retention_count {
+                    backups.prune(retention_count, id).map_err(|_| {
+                        elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
+                            "apply server backup retention",
+                        )
+                    })?;
+                }
                 return Ok(Some(serde_json::to_value(backup)?));
             }
             files.create_archive(path, destination).map_err(|_| {

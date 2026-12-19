@@ -80,24 +80,28 @@ impl ServerBackups {
                 continue;
             }
             let metadata = entry.metadata().map_err(map_io)?;
-            let created_at_unix = metadata
+            let modified = metadata
                 .modified()
                 .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |duration| duration.as_secs());
-            backups.push(BackupEntry {
-                id: id.to_owned(),
-                size_bytes: metadata.len(),
-                created_at_unix,
-            });
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+            let sort_key = modified.map_or(0, |duration| duration.as_nanos());
+            let created_at_unix = modified.map_or(0, |duration| duration.as_secs());
+            backups.push((
+                sort_key,
+                BackupEntry {
+                    id: id.to_owned(),
+                    size_bytes: metadata.len(),
+                    created_at_unix,
+                },
+            ));
         }
         backups.sort_by(|left, right| {
             right
-                .created_at_unix
-                .cmp(&left.created_at_unix)
-                .then_with(|| left.id.cmp(&right.id))
+                .0
+                .cmp(&left.0)
+                .then_with(|| left.1.id.cmp(&right.1.id))
         });
-        Ok(backups)
+        Ok(backups.into_iter().map(|(_, backup)| backup).collect())
     }
 
     pub fn delete(&self, id: &str) -> Result<(), FileError> {
@@ -111,6 +115,30 @@ impl ServerBackups {
                 .and_then(|directory| directory.sync_all())
                 .map_err(map_io)
         })
+    }
+
+    pub fn prune(&self, retain_count: usize, preserve_id: &str) -> Result<usize, FileError> {
+        if !(1..=100).contains(&retain_count) {
+            return Err(FileError::InvalidPath);
+        }
+        let backups = self.list()?;
+        if !backups.iter().any(|backup| backup.id == preserve_id) {
+            return Err(FileError::NotFound);
+        }
+        let mut removed = 0;
+        let mut retained = 1;
+        for backup in backups {
+            if backup.id == preserve_id {
+                continue;
+            }
+            if retained < retain_count {
+                retained += 1;
+            } else {
+                self.delete(&backup.id)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     pub fn create(&self, files: &ServerFiles, id: &str) -> Result<BackupEntry, FileError> {

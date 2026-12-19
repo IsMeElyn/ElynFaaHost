@@ -65,4 +65,4 @@
 
 ## Next task
 
-Manual and scheduled streaming server backup creation, listing, deletion, and restore through the Files view are implemented. Schedules are persistent and wait for an online node and offline server. Continue Phase 6 with backup retention policies, eggs/templates, network allocations, and database provisioning. Later security backlog: scoped API tokens and configurable audit retention. Server deletion/reinstall also remains outstanding. Verify Docker-backed metrics and console against a configured Engine when available.
+Manual and scheduled streaming server backup creation, listing, deletion, restore, and configurable retention are implemented. Schedules are persistent, wait for an online node and offline server, and can retain 1–100 snapshots; manual backups honor a configured retention count. Continue Phase 6 with eggs/templates, network allocations, and database provisioning. Later security backlog: scoped API tokens and configurable audit retention. Server deletion/reinstall also remains outstanding. Verify Docker-backed metrics and console against a configured Engine when available.

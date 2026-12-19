@@ -29,7 +29,7 @@
   type NodeMetricPoint = { sampled_at: string; cpu_percent: number; memory_total_bytes: number; memory_used_bytes: number; load_average: number[]; uptime_seconds: number };
   type UserSummary = { id: string; username: string; role: 'admin' | 'operator' | 'readonly'; disabled: boolean; created_at: string };
   type AuditEvent = { id: string; actor_username: string | null; action: string; resource_type: string; resource_id: string | null; created_at: string };
-  type BackupSchedule = { interval_hours: number; next_run_at: string; last_run_at: string | null; last_status: 'idle' | 'queued' | 'succeeded' | 'failed' };
+  type BackupSchedule = { interval_hours: number; retention_count: number; next_run_at: string; last_run_at: string | null; last_status: 'idle' | 'queued' | 'succeeded' | 'failed' };
   type Page = 'overview' | 'servers' | 'nodes' | 'users' | 'audit';
   const navItems: Array<{ id: Page; label: string; icon: string }> = [
     { id: 'overview', label: 'Overview', icon: '◫' },
@@ -57,6 +57,7 @@
   let selectedServer: ServerDetail | null = null;
   let backupSchedule: BackupSchedule | null = null;
   let backupIntervalHours = 24;
+  let backupRetentionCount = 10;
   let activePage: Page = 'overview';
   let adminError = '';
   let adminNotice = '';
@@ -264,13 +265,14 @@
   async function loadBackupSchedule(serverId: string) {
     backupSchedule = await adminFetch<BackupSchedule | null>(`/api/v1/servers/${serverId}/backups/schedule`);
     backupIntervalHours = backupSchedule?.interval_hours ?? 24;
+    backupRetentionCount = backupSchedule?.retention_count ?? 10;
   }
 
   async function saveBackupSchedule() {
     if (!selectedServer) return;
     try {
       backupSchedule = await adminFetch<BackupSchedule>(`/api/v1/servers/${selectedServer.id}/backups/schedule`, {
-        method: 'POST', body: JSON.stringify({ interval_hours: Number(backupIntervalHours) })
+        method: 'POST', body: JSON.stringify({ interval_hours: Number(backupIntervalHours), retention_count: Number(backupRetentionCount) })
       });
       adminNotice = `Backup dijadwalkan setiap ${backupSchedule.interval_hours} jam.`;
       adminError = '';
@@ -283,6 +285,7 @@
       await adminFetch(`/api/v1/servers/${selectedServer.id}/backups/schedule`, { method: 'DELETE' });
       backupSchedule = null;
       backupIntervalHours = 24;
+      backupRetentionCount = 10;
       adminNotice = 'Jadwal backup dihapus.';
       adminError = '';
     } catch (error) { adminError = error instanceof Error ? error.message : 'Tidak dapat menghapus jadwal backup.'; }
@@ -478,7 +481,7 @@
   async function createPersistentBackup() {
     filesBusy = true;
     adminError = '';
-    const destination = `backup:${crypto.randomUUID()}`;
+    const destination = `backup:${crypto.randomUUID()}${backupSchedule ? `:${backupSchedule.retention_count}` : ''}`;
     try {
       const backup = await runFileOperation('archive', '', undefined, destination) as { id: string };
       await listServerFiles('.elyn_backups');
@@ -699,8 +702,8 @@
               </article>
               <article class="panel backup-schedule-panel">
                 <div class="panel-heading"><div><h3>Backup schedule</h3><p>Runs only when this server is offline and its node is online.</p></div></div>
-                <div class="backup-schedule-controls"><label>Repeat every (hours)<input type="number" min="1" max="720" bind:value={backupIntervalHours} disabled={authRole === 'readonly'} /></label><button class="primary-button" disabled={authRole === 'readonly' || !Number.isInteger(Number(backupIntervalHours)) || Number(backupIntervalHours) < 1 || Number(backupIntervalHours) > 720} on:click={saveBackupSchedule}>{backupSchedule ? 'Update schedule' : 'Set schedule'}</button>{#if backupSchedule}<button class="danger-button" disabled={authRole === 'readonly'} on:click={deleteBackupSchedule}>Remove</button>{/if}</div>
-                {#if backupSchedule}<p class="subheading">Next run: {new Date(backupSchedule.next_run_at).toLocaleString()} · Last result: {backupSchedule.last_status}{backupSchedule.last_run_at ? ` · ${new Date(backupSchedule.last_run_at).toLocaleString()}` : ''}</p>{:else}<p class="subheading">No recurring backup is scheduled.</p>{/if}
+                <div class="backup-schedule-controls"><label>Repeat every (hours)<input type="number" min="1" max="720" bind:value={backupIntervalHours} disabled={authRole === 'readonly'} /></label><label>Keep snapshots<input type="number" min="1" max="100" bind:value={backupRetentionCount} disabled={authRole === 'readonly'} /></label><button class="primary-button" disabled={authRole === 'readonly' || !Number.isInteger(Number(backupIntervalHours)) || Number(backupIntervalHours) < 1 || Number(backupIntervalHours) > 720 || !Number.isInteger(Number(backupRetentionCount)) || Number(backupRetentionCount) < 1 || Number(backupRetentionCount) > 100} on:click={saveBackupSchedule}>{backupSchedule ? 'Update schedule' : 'Set schedule'}</button>{#if backupSchedule}<button class="danger-button" disabled={authRole === 'readonly'} on:click={deleteBackupSchedule}>Remove</button>{/if}</div>
+                {#if backupSchedule}<p class="subheading">Next run: {new Date(backupSchedule.next_run_at).toLocaleString()} · Keep {backupSchedule.retention_count} snapshots · Last result: {backupSchedule.last_status}{backupSchedule.last_run_at ? ` · ${new Date(backupSchedule.last_run_at).toLocaleString()}` : ''}</p>{:else}<p class="subheading">No recurring backup is scheduled.</p>{/if}
               </article>
               <article class="panel console-panel">
                 <div class="panel-heading"><div><h3>Console</h3><p><i class="console-dot" class:connected={consoleState === 'connected'}></i>{consoleState}</p></div><div class="console-actions"><input aria-label="Search console" placeholder="Search output" bind:value={consoleSearch} /><button class="quiet-button bordered" on:click={() => (consolePaused = !consolePaused)}>{consolePaused ? 'Resume scroll' : 'Pause scroll'}</button><button class="quiet-button bordered" on:click={() => (consoleEntries = [])}>Clear</button><button class="quiet-button bordered" disabled={selectedServer?.status !== 'running'} on:click={() => connectConsole(selectedServer?.id ?? '')}>Reconnect</button></div></div>

@@ -85,10 +85,12 @@ struct FileTransferRequest {
 #[derive(Deserialize)]
 struct BackupScheduleRequest {
     interval_hours: u16,
+    retention_count: u8,
 }
 #[derive(Serialize)]
 struct BackupScheduleResponse {
     interval_hours: u16,
+    retention_count: u8,
     next_run_at: String,
     last_run_at: Option<String>,
     last_status: String,
@@ -2195,19 +2197,22 @@ async fn get_backup_schedule(
     .await?;
     let server_uuid = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
-    let row = sqlx::query_as::<_, (i64, String, Option<String>, String)>(
-        "SELECT interval_hours, next_run_at, last_run_at, last_status FROM backup_schedules WHERE server_id = ?",
+    let row = sqlx::query_as::<_, (i64, i64, String, Option<String>, String)>(
+        "SELECT interval_hours, retention_count, next_run_at, last_run_at, last_status FROM backup_schedules WHERE server_id = ?",
     )
     .bind(server_uuid.to_string())
     .fetch_optional(&state.pool)
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read backup schedule"))?;
     Ok(Json(row.map(
-        |(interval_hours, next_run_at, last_run_at, last_status)| BackupScheduleResponse {
-            interval_hours: interval_hours as u16,
-            next_run_at,
-            last_run_at,
-            last_status,
+        |(interval_hours, retention_count, next_run_at, last_run_at, last_status)| {
+            BackupScheduleResponse {
+                interval_hours: interval_hours as u16,
+                retention_count: retention_count as u8,
+                next_run_at,
+                last_run_at,
+                last_status,
+            }
         },
     )))
 }
@@ -2232,15 +2237,22 @@ async fn set_backup_schedule(
             "backup interval must be between 1 and 720 hours",
         ));
     }
+    if !(1..=100).contains(&request.retention_count) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "backup retention must be between 1 and 100 snapshots",
+        ));
+    }
     let server_uuid = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let schedule_id = Uuid::new_v4().to_string();
     let row = sqlx::query_as::<_, (String, Option<String>, String)>(
-        "INSERT INTO backup_schedules (id, server_id, interval_hours, next_run_at) VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || ? || ' hours')) ON CONFLICT(server_id) DO UPDATE SET interval_hours = excluded.interval_hours, next_run_at = excluded.next_run_at, last_status = CASE WHEN backup_schedules.last_status = 'queued' THEN 'queued' ELSE 'idle' END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') RETURNING next_run_at, last_run_at, last_status",
+        "INSERT INTO backup_schedules (id, server_id, interval_hours, retention_count, next_run_at) VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || ? || ' hours')) ON CONFLICT(server_id) DO UPDATE SET interval_hours = excluded.interval_hours, retention_count = excluded.retention_count, next_run_at = excluded.next_run_at, last_status = CASE WHEN backup_schedules.last_status = 'queued' THEN 'queued' ELSE 'idle' END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') RETURNING next_run_at, last_run_at, last_status",
     )
     .bind(schedule_id)
     .bind(server_uuid.to_string())
     .bind(i64::from(request.interval_hours))
+    .bind(i64::from(request.retention_count))
     .bind(i64::from(request.interval_hours))
     .fetch_one(&state.pool)
     .await
@@ -2255,6 +2267,7 @@ async fn set_backup_schedule(
     .await?;
     Ok(Json(BackupScheduleResponse {
         interval_hours: request.interval_hours,
+        retention_count: request.retention_count,
         next_run_at: row.0,
         last_run_at: row.1,
         last_status: row.2,
@@ -2300,12 +2313,12 @@ async fn delete_backup_schedule(
 async fn run_due_backup_schedule(state: &AppState) -> Result<(), sqlx::Error> {
     loop {
         let mut transaction = state.pool.begin().await?;
-        let schedule = sqlx::query_as::<_, (String, String)>(
-            "UPDATE backup_schedules SET next_run_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || interval_hours || ' hours'), last_run_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), last_status = 'queued', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = (SELECT schedules.id FROM backup_schedules schedules JOIN servers ON servers.id = schedules.server_id JOIN nodes ON nodes.id = servers.node_id WHERE schedules.next_run_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AND schedules.last_status != 'queued' AND servers.status = 'offline' AND nodes.status = 'online' AND nodes.revoked_at IS NULL ORDER BY schedules.next_run_at LIMIT 1) RETURNING id, server_id",
+        let schedule = sqlx::query_as::<_, (String, String, i64)>(
+            "UPDATE backup_schedules SET next_run_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || interval_hours || ' hours'), last_run_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), last_status = 'queued', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = (SELECT schedules.id FROM backup_schedules schedules JOIN servers ON servers.id = schedules.server_id JOIN nodes ON nodes.id = servers.node_id WHERE schedules.next_run_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AND schedules.last_status != 'queued' AND servers.status = 'offline' AND nodes.status = 'online' AND nodes.revoked_at IS NULL ORDER BY schedules.next_run_at LIMIT 1) RETURNING id, server_id, retention_count",
         )
         .fetch_optional(&mut *transaction)
         .await?;
-        let Some((schedule_id, server_id)) = schedule else {
+        let Some((schedule_id, server_id, retention_count)) = schedule else {
             transaction.commit().await?;
             return Ok(());
         };
@@ -2317,7 +2330,7 @@ async fn run_due_backup_schedule(state: &AppState) -> Result<(), sqlx::Error> {
         let backup_id = Uuid::new_v4();
         let payload = serde_json::json!({
             "path": "",
-            "destination": format!("backup:{backup_id}")
+            "destination": format!("backup:{backup_id}:{retention_count}")
         });
         sqlx::query("INSERT INTO node_commands (id, node_id, server_id, action, payload) VALUES (?, ?, ?, 'file_archive', ?)")
             .bind(command_id.to_string())
