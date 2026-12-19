@@ -33,6 +33,7 @@
   type UserSummary = { id: string; username: string; role: 'admin' | 'operator' | 'readonly'; disabled: boolean; created_at: string };
   type AuditEvent = { id: string; actor_username: string | null; action: string; resource_type: string; resource_id: string | null; created_at: string };
   type BackupSchedule = { interval_hours: number; retention_count: number; next_run_at: string; last_run_at: string | null; last_status: 'idle' | 'queued' | 'succeeded' | 'failed' };
+  type ServerDatabase = { id: string; database_name: string; database_user: string; host: string; port: number; created_at: string };
   type Page = 'overview' | 'servers' | 'nodes' | 'users' | 'audit';
   const navItems: Array<{ id: Page; label: string; icon: string }> = [
     { id: 'overview', label: 'Overview', icon: '◫' },
@@ -62,6 +63,8 @@
   let backupSchedule: BackupSchedule | null = null;
   let backupIntervalHours = 24;
   let backupRetentionCount = 10;
+  let serverDatabases: ServerDatabase[] = [];
+  let newDatabasePassword = '';
   let activePage: Page = 'overview';
   let adminError = '';
   let adminNotice = '';
@@ -181,6 +184,7 @@
       if (selectedServerId && servers.some((server) => server.id === selectedServerId)) {
         selectedServer = await adminFetch<ServerDetail>(`/api/v1/servers/${selectedServerId}`);
         await loadBackupSchedule(selectedServerId);
+        await loadServerDatabases(selectedServerId);
       } else if (selectedServerId) {
         selectedServerId = '';
         selectedServer = null;
@@ -264,6 +268,7 @@
     try {
       selectedServer = await adminFetch<ServerDetail>(`/api/v1/servers/${server.id}`);
       await loadBackupSchedule(server.id);
+      await loadServerDatabases(server.id);
       filePath = '';
       fileEntries = [];
       openedFile = '';
@@ -280,6 +285,32 @@
     backupSchedule = await adminFetch<BackupSchedule | null>(`/api/v1/servers/${serverId}/backups/schedule`);
     backupIntervalHours = backupSchedule?.interval_hours ?? 24;
     backupRetentionCount = backupSchedule?.retention_count ?? 10;
+  }
+
+  async function loadServerDatabases(serverId: string) {
+    serverDatabases = await adminFetch<ServerDatabase[]>(`/api/v1/servers/${serverId}/databases`);
+    newDatabasePassword = '';
+  }
+
+  async function createServerDatabase() {
+    if (!selectedServer) return;
+    try {
+      const result = await adminFetch<{ database: ServerDatabase; password: string }>(`/api/v1/servers/${selectedServer.id}/databases`, { method: 'POST' });
+      serverDatabases = [...serverDatabases, result.database];
+      newDatabasePassword = result.password;
+      adminNotice = 'Database dibuat. Salin password sekarang; password hanya ditampilkan sekali.';
+      adminError = '';
+    } catch (error) { adminError = error instanceof Error ? error.message : 'Tidak dapat membuat database.'; }
+  }
+
+  async function deleteServerDatabase(database: ServerDatabase) {
+    if (!selectedServer || !window.confirm(`Hapus database ${database.database_name} beserta seluruh datanya?`)) return;
+    try {
+      await adminFetch(`/api/v1/servers/${selectedServer.id}/databases/${database.id}`, { method: 'DELETE' });
+      serverDatabases = serverDatabases.filter((item) => item.id !== database.id);
+      newDatabasePassword = '';
+      adminNotice = `Database ${database.database_name} dihapus.`;
+    } catch (error) { adminError = error instanceof Error ? error.message : 'Tidak dapat menghapus database.'; }
   }
 
   async function saveBackupSchedule() {
@@ -724,6 +755,12 @@
                 <div class="panel-heading"><div><h3>Backup schedule</h3><p>Runs only when this server is offline and its node is online.</p></div></div>
                 <div class="backup-schedule-controls"><label>Repeat every (hours)<input type="number" min="1" max="720" bind:value={backupIntervalHours} disabled={authRole === 'readonly'} /></label><label>Keep snapshots<input type="number" min="1" max="100" bind:value={backupRetentionCount} disabled={authRole === 'readonly'} /></label><button class="primary-button" disabled={authRole === 'readonly' || !Number.isInteger(Number(backupIntervalHours)) || Number(backupIntervalHours) < 1 || Number(backupIntervalHours) > 720 || !Number.isInteger(Number(backupRetentionCount)) || Number(backupRetentionCount) < 1 || Number(backupRetentionCount) > 100} on:click={saveBackupSchedule}>{backupSchedule ? 'Update schedule' : 'Set schedule'}</button>{#if backupSchedule}<button class="danger-button" disabled={authRole === 'readonly'} on:click={deleteBackupSchedule}>Remove</button>{/if}</div>
                 {#if backupSchedule}<p class="subheading">Next run: {new Date(backupSchedule.next_run_at).toLocaleString()} · Keep {backupSchedule.retention_count} snapshots · Last result: {backupSchedule.last_status}{backupSchedule.last_run_at ? ` · ${new Date(backupSchedule.last_run_at).toLocaleString()}` : ''}</p>{:else}<p class="subheading">No recurring backup is scheduled.</p>{/if}
+              </article>
+              <article class="panel backup-schedule-panel">
+                <div class="panel-heading"><div><h3>Databases</h3><p>MySQL/MariaDB server databases for this server.</p></div><button class="primary-button" disabled={authRole === 'readonly' || serverDatabases.length >= 5} on:click={createServerDatabase}>Create database</button></div>
+                {#if newDatabasePassword}<div class="notice">Password (salin sekarang): <code>{newDatabasePassword}</code></div>{/if}
+                {#if serverDatabases.length}<div class="file-entries">{#each serverDatabases as database}<div class="file-entry"><span><strong>{database.database_name}</strong><small>{database.database_user}@{database.host}:{database.port}</small></span><button class="danger-button" disabled={authRole === 'readonly'} on:click={() => deleteServerDatabase(database)}>Drop database</button></div>{/each}</div>{:else}<p class="subheading">No databases provisioned.</p>{/if}
+                <p class="subheading">Passwords are shown once. Maximum 5 databases per server.</p>
               </article>
               <article class="panel console-panel">
                 <div class="panel-heading"><div><h3>Console</h3><p><i class="console-dot" class:connected={consoleState === 'connected'}></i>{consoleState}</p></div><div class="console-actions"><input aria-label="Search console" placeholder="Search output" bind:value={consoleSearch} /><button class="quiet-button bordered" on:click={() => (consolePaused = !consolePaused)}>{consolePaused ? 'Resume scroll' : 'Pause scroll'}</button><button class="quiet-button bordered" on:click={() => (consoleEntries = [])}>Clear</button><button class="quiet-button bordered" disabled={selectedServer?.status !== 'running'} on:click={() => connectConsole(selectedServer?.id ?? '')}>Reconnect</button></div></div>

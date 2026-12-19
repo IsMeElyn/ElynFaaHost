@@ -15,11 +15,16 @@ use axum::{
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{sqlite::SqlitePoolOptions, Sqlite, SqlitePool, Transaction};
+use sqlx::{
+    mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions},
+    sqlite::SqlitePoolOptions,
+    Sqlite, SqlitePool, Transaction,
+};
 use std::{
     collections::HashMap,
     env,
     net::SocketAddr,
+    str::FromStr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -30,10 +35,18 @@ use uuid::Uuid;
 #[derive(Clone)]
 struct AppState {
     pool: SqlitePool,
+    server_database: Option<ServerDatabaseState>,
     bootstrap_token: Option<String>,
     console_events: tokio::sync::broadcast::Sender<ConsoleEvent>,
     console_tickets: Arc<Mutex<HashMap<String, (Uuid, Instant)>>>,
     login_failures: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
+}
+
+#[derive(Clone)]
+struct ServerDatabaseState {
+    pool: MySqlPool,
+    host: String,
+    port: u16,
 }
 
 #[derive(Clone, Serialize)]
@@ -393,6 +406,22 @@ struct ServerTemplate {
     is_builtin: bool,
 }
 
+#[derive(Serialize)]
+struct ServerDatabaseResponse {
+    id: Uuid,
+    database_name: String,
+    database_user: String,
+    host: String,
+    port: u16,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+struct CreatedServerDatabaseResponse {
+    database: ServerDatabaseResponse,
+    password: String,
+}
+
 #[derive(Deserialize)]
 struct UpdateServerConfigRequest {
     image: String,
@@ -540,8 +569,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     sqlx::migrate!("../../migrations").run(&pool).await?;
 
+    let server_database = if let Ok(url) = env::var("ELYNS_SERVER_DATABASE_URL") {
+        let options = MySqlConnectOptions::from_str(&url)?;
+        let host = options.get_host().to_owned();
+        let port = options.get_port();
+        let pool = MySqlPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await?;
+        Some(ServerDatabaseState { pool, host, port })
+    } else {
+        None
+    };
+
     let state = AppState {
         pool,
+        server_database,
         bootstrap_token: env::var("ELYNS_BOOTSTRAP_TOKEN")
             .ok()
             .filter(|token| token.len() >= 32),
@@ -608,6 +651,14 @@ fn build_router(state: AppState) -> Router {
             put(update_server_template).delete(delete_server_template),
         )
         .route("/api/v1/servers/:server_id", get(get_server))
+        .route(
+            "/api/v1/servers/:server_id/databases",
+            get(list_server_databases).post(create_server_database),
+        )
+        .route(
+            "/api/v1/servers/:server_id/databases/:database_id",
+            axum::routing::delete(delete_server_database),
+        )
         .route(
             "/api/v1/servers/:server_id/backups/schedule",
             get(get_backup_schedule)
@@ -2534,6 +2585,255 @@ fn validate_template_request(request: &TemplateRequest) -> Result<(), ApiError> 
     })
 }
 
+async fn list_server_databases(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ServerDatabaseResponse>>, ApiError> {
+    authorize_server_access(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &server_id,
+        "view",
+    )
+    .await?;
+    let rows = sqlx::query_as::<_, (String, String, String, String, i64, String)>(
+        "SELECT id, database_name, database_user, host, port, created_at FROM server_databases WHERE server_id = ? ORDER BY created_at",
+    ).bind(&server_id).fetch_all(&state.pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not list server databases"))?;
+    Ok(Json(
+        rows.into_iter()
+            .filter_map(
+                |(id, database_name, database_user, host, port, created_at)| {
+                    Some(ServerDatabaseResponse {
+                        id: Uuid::parse_str(&id).ok()?,
+                        database_name,
+                        database_user,
+                        host,
+                        port: u16::try_from(port).ok()?,
+                        created_at,
+                    })
+                },
+            )
+            .collect(),
+    ))
+}
+
+async fn create_server_database(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<CreatedServerDatabaseResponse>), ApiError> {
+    authorize_server_access(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &server_id,
+        "config",
+    )
+    .await?;
+    let database_state = state.server_database.as_ref().ok_or(ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "server database provisioning is not configured",
+    ))?;
+    let parsed = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    let server_exists = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM servers WHERE id = ?")
+        .bind(&server_id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read server"))?;
+    if server_exists == 0 {
+        return Err(ApiError(StatusCode::NOT_FOUND, "server not found"));
+    }
+    let count =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM server_databases WHERE server_id = ?")
+            .bind(&server_id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not read server databases",
+                )
+            })?;
+    if count >= 5 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "a server can have at most five databases",
+        ));
+    }
+    let db = format!("elyn_{}", parsed.simple());
+    let user = format!("elynu_{}", parsed.simple());
+    let id = Uuid::new_v4();
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let password = hex::encode(bytes);
+    let pool = &database_state.pool;
+    sqlx::query(&format!(
+        "CREATE DATABASE `{db}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+    ))
+    .execute(pool)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not create database",
+        )
+    })?;
+    if sqlx::query(&format!(
+        "CREATE USER '{user}'@'%' IDENTIFIED BY '{password}'"
+    ))
+    .execute(pool)
+    .await
+    .is_err()
+    {
+        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS `{db}`"))
+            .execute(pool)
+            .await;
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not create database user",
+        ));
+    }
+    if sqlx::query(&format!("GRANT ALL PRIVILEGES ON `{db}`.* TO '{user}'@'%'"))
+        .execute(pool)
+        .await
+        .is_err()
+    {
+        let _ = sqlx::query(&format!("DROP USER IF EXISTS '{user}'@'%'"))
+            .execute(pool)
+            .await;
+        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS `{db}`"))
+            .execute(pool)
+            .await;
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not grant database access",
+        ));
+    }
+    let inserted = sqlx::query("INSERT INTO server_databases (id, server_id, database_name, database_user, host, port) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(id.to_string()).bind(&server_id).bind(&db).bind(&user).bind(&database_state.host).bind(database_state.port).execute(&state.pool).await;
+    if inserted.is_err() {
+        let _ = sqlx::query(&format!("DROP USER IF EXISTS '{user}'@'%'"))
+            .execute(pool)
+            .await;
+        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS `{db}`"))
+            .execute(pool)
+            .await;
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not save database metadata",
+        ));
+    }
+    let created_at =
+        sqlx::query_scalar::<_, String>("SELECT created_at FROM server_databases WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not read database metadata",
+                )
+            })?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "server.database.create",
+        "server_database",
+        Some(&id.to_string()),
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedServerDatabaseResponse {
+            database: ServerDatabaseResponse {
+                id,
+                database_name: db,
+                database_user: user,
+                host: database_state.host.clone(),
+                port: database_state.port,
+                created_at,
+            },
+            password,
+        }),
+    ))
+}
+
+async fn delete_server_database(
+    State(state): State<AppState>,
+    Path((server_id, database_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    authorize_server_access(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &server_id,
+        "config",
+    )
+    .await?;
+    let db_state = state.server_database.as_ref().ok_or(ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "server database provisioning is not configured",
+    ))?;
+    let row = sqlx::query_as::<_, (String, String)>(
+        "SELECT database_name, database_user FROM server_databases WHERE id = ? AND server_id = ?",
+    )
+    .bind(&database_id)
+    .bind(&server_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not read database metadata",
+        )
+    })?
+    .ok_or(ApiError(StatusCode::NOT_FOUND, "database not found"))?;
+    let (name, user) = row;
+    if !name.starts_with("elyn_") || !user.starts_with("elynu_") {
+        return Err(ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "database metadata is invalid",
+        ));
+    }
+    sqlx::query(&format!("DROP USER IF EXISTS '{user}'@'%'"))
+        .execute(&db_state.pool)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not drop database user",
+            )
+        })?;
+    sqlx::query(&format!("DROP DATABASE IF EXISTS `{name}`"))
+        .execute(&db_state.pool)
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not drop database"))?;
+    sqlx::query("DELETE FROM server_databases WHERE id = ? AND server_id = ?")
+        .bind(&database_id)
+        .bind(&server_id)
+        .execute(&state.pool)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not remove database metadata",
+            )
+        })?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "server.database.delete",
+        "server_database",
+        Some(&database_id),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn get_backup_schedule(
     State(state): State<AppState>,
     Path(server_id): Path<String>,
@@ -4007,6 +4307,7 @@ mod tests {
         (
             build_router(AppState {
                 pool,
+                server_database: None,
                 bootstrap_token: Some("bootstrap-secret-012345678901234567890".to_owned()),
                 console_events,
                 console_tickets: Arc::new(Mutex::new(HashMap::new())),
@@ -4403,6 +4704,7 @@ mod tests {
             .expect("node migration should apply");
         let app = build_router(AppState {
             pool,
+            server_database: None,
             bootstrap_token: None,
             console_events: tokio::sync::broadcast::channel(256).0,
             console_tickets: Arc::new(Mutex::new(HashMap::new())),
