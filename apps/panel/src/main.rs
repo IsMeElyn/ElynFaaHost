@@ -1,9 +1,13 @@
+use argon2::{
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -119,6 +123,25 @@ struct HealthResponse {
 #[derive(Deserialize)]
 struct CreateNodeRequest {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct SetupAdminRequest {
+    username: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+#[derive(Serialize)]
+struct AuthenticatedUser {
+    id: String,
+    username: String,
+    role: String,
 }
 
 #[derive(Deserialize)]
@@ -431,6 +454,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/auth/setup", post(setup_admin))
+        .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/logout", post(logout))
+        .route("/api/v1/auth/me", get(current_user))
         .route("/api/v1/nodes", get(list_nodes).post(register_node))
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/:server_id", get(get_server))
@@ -528,6 +555,216 @@ fn build_router(state: AppState) -> Router {
             post(rotate_node_credential).delete(revoke_node_credential),
         )
         .with_state(state)
+}
+
+async fn setup_admin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SetupAdminRequest>,
+) -> Result<StatusCode, ApiError> {
+    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    validate_username_password(&request.username, &request.password)?;
+    let password_hash = hash_password(request.password).await?;
+    let mut transaction = state.pool.begin().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not start account setup",
+        )
+    })?;
+    let existing = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not check account setup",
+            )
+        })?;
+    if existing != 0 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "initial administrator is already configured",
+        ));
+    }
+    sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES (?, ?, ?, 'admin')")
+        .bind(Uuid::new_v4().to_string())
+        .bind(request.username.trim())
+        .bind(password_hash)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::CONFLICT,
+                "could not create initial administrator",
+            )
+        })?;
+    transaction.commit().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not finish account setup",
+        )
+    })?;
+    Ok(StatusCode::CREATED)
+}
+
+async fn login(
+    State(state): State<AppState>,
+    Json(request): Json<LoginRequest>,
+) -> Result<(StatusCode, HeaderMap, Json<AuthenticatedUser>), ApiError> {
+    if request.username.len() > 64 || request.password.len() > 1024 {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "invalid username or password",
+        ));
+    }
+    let row = sqlx::query_as::<_, (String, String, String, Option<String>)>(
+        "SELECT id, username, password_hash, disabled_at FROM users WHERE username = ? COLLATE NOCASE",
+    ).bind(request.username.trim()).fetch_optional(&state.pool).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read account"))?
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid username or password"))?;
+    if row.3.is_some() || !verify_password(request.password, row.2).await? {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "invalid username or password",
+        ));
+    }
+    let session_token = new_node_token();
+    let session_hash = token_hash(&session_token);
+    sqlx::query("INSERT INTO user_sessions (token_hash, user_id, expires_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+12 hours'))")
+        .bind(session_hash.to_vec()).bind(&row.0).execute(&state.pool).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not create session"))?;
+    let mut response_headers = HeaderMap::new();
+    let cookie = HeaderValue::from_str(&format!(
+        "elyn_session={session_token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=43200"
+    ))
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not create session cookie",
+        )
+    })?;
+    response_headers.insert(header::SET_COOKIE, cookie);
+    Ok((
+        StatusCode::OK,
+        response_headers,
+        Json(AuthenticatedUser {
+            id: row.0,
+            username: row.1,
+            role: "admin".to_owned(),
+        }),
+    ))
+}
+
+async fn current_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AuthenticatedUser>, ApiError> {
+    Ok(Json(authenticated_user(&state.pool, &headers).await?))
+}
+
+async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, HeaderMap), ApiError> {
+    if let Some(token) = session_cookie(&headers) {
+        sqlx::query("DELETE FROM user_sessions WHERE token_hash = ?")
+            .bind(token_hash(token).to_vec())
+            .execute(&state.pool)
+            .await
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not end session"))?;
+    }
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static(
+            "elyn_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0",
+        ),
+    );
+    Ok((StatusCode::NO_CONTENT, response_headers))
+}
+
+async fn authenticated_user(
+    pool: &SqlitePool,
+    headers: &HeaderMap,
+) -> Result<AuthenticatedUser, ApiError> {
+    let token = session_cookie(headers).ok_or(ApiError(
+        StatusCode::UNAUTHORIZED,
+        "authentication required",
+    ))?;
+    sqlx::query_as::<_, (String, String, String)>("SELECT users.id, users.username, users.role FROM user_sessions JOIN users ON users.id = user_sessions.user_id WHERE user_sessions.token_hash = ? AND user_sessions.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AND users.disabled_at IS NULL")
+        .bind(token_hash(token).to_vec()).fetch_optional(pool).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not verify session"))?
+        .map(|(id, username, role)| AuthenticatedUser { id, username, role })
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "session is invalid or expired"))
+}
+
+fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            (name == "elyn_session" && value.len() == 64).then_some(value)
+        })
+}
+
+fn validate_username_password(username: &str, password: &str) -> Result<(), ApiError> {
+    let username = username.trim();
+    if !(3..=64).contains(&username.len())
+        || !username
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "username must be 3-64 ASCII letters, numbers, dots, underscores, or hyphens",
+        ));
+    }
+    if !(12..=1024).contains(&password.len()) || password.contains('\0') {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "password must be 12-1024 bytes",
+        ));
+    }
+    Ok(())
+}
+
+async fn hash_password(password: String) -> Result<String, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map(|hash| hash.to_string())
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed"))?
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed"))
+}
+
+async fn verify_password(password: String, encoded_hash: String) -> Result<bool, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let parsed = PasswordHash::new(&encoded_hash).map_err(|_| ())?;
+        Ok::<_, ()>(
+            Argon2::default()
+                .verify_password(password.as_bytes(), &parsed)
+                .is_ok(),
+        )
+    })
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "password verification failed",
+        )
+    })?
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "password verification failed",
+        )
+    })
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -2265,6 +2502,78 @@ mod tests {
         let body = response_json(response).await;
         assert_eq!(body["status"], "ok");
         assert_eq!(body["database"], "ok");
+    }
+
+    #[tokio::test]
+    async fn initial_admin_setup_and_revocable_session_work() {
+        let app = test_app().await;
+        let bootstrap = "bootstrap-secret-012345678901234567890";
+        let setup = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/auth/setup",
+                Some(bootstrap),
+                Some(r#"{"username":"admin","password":"a-long-test-password-123"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(setup.status(), StatusCode::CREATED);
+        let repeated = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/auth/setup",
+                Some(bootstrap),
+                Some(r#"{"username":"second","password":"a-long-test-password-456"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(repeated.status(), StatusCode::CONFLICT);
+        let login = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/auth/login",
+                None,
+                Some(r#"{"username":"admin","password":"a-long-test-password-123"}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let cookie = login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(cookie.contains("HttpOnly; Secure; SameSite=Strict"));
+        assert!(!cookie.contains("a-long-test-password-123"));
+        let session = cookie.split(';').next().unwrap().to_owned();
+        let mut me_request = request("GET", "/api/v1/auth/me", None, None);
+        me_request
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+        let me = app.clone().oneshot(me_request).await.unwrap();
+        assert_eq!(me.status(), StatusCode::OK);
+        assert_eq!(response_json(me).await["username"], "admin");
+        let mut logout_request = request("POST", "/api/v1/auth/logout", None, None);
+        logout_request
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+        assert_eq!(
+            app.clone().oneshot(logout_request).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        let mut expired_request = request("GET", "/api/v1/auth/me", None, None);
+        expired_request
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+        assert_eq!(
+            app.oneshot(expired_request).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]

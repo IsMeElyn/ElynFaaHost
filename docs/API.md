@@ -4,6 +4,10 @@
 
 `GET /api/v1/health` is unauthenticated and returns JSON fields `status` (`ok` or `degraded`) and `database` (`ok` or `error`).
 
+## User sessions
+
+`POST /api/v1/auth/setup` accepts `{"username":"admin","password":"at least 12 characters"}` and requires the bootstrap bearer token. It creates the first administrator once; later setup requests return `409`. Passwords are hashed with Argon2id. `POST /api/v1/auth/login` accepts username/password and sets a 12-hour opaque session cookie (`HttpOnly`, `Secure`, `SameSite=Strict`). `GET /api/v1/auth/me` reports the active session user, and `POST /api/v1/auth/logout` revokes the server-side session. Management routes still require the bootstrap bearer token until operator authorization is migrated.
+
 ## Node management
 
 Node administration routes require `Authorization: Bearer <ELYNS_BOOTSTRAP_TOKEN>`. The bootstrap token must be at least 32 characters. It is a temporary provisioning control and is not a user identity or general panel API token.
@@ -47,4 +51,4 @@ Node heartbeats may include host CPU, memory, load average, and uptime metrics. 
 
 Node command delivery uses `GET /api/v1/nodes/{node_id}/commands` with the node bearer token. It leases at most one command for 60 seconds. `POST /api/v1/nodes/{node_id}/commands/{command_id}/result` reports `{"succeeded":true}` or `{"succeeded":false,"error":"..."}`; only the matching authenticated node can acknowledge it. The queued create payload is cleared after completion or revocation. `GET /api/v1/nodes/{node_id}/commands/{command_id}` returns command status to the bootstrap-token operator. Revoking a node fails its queued commands.
 
-New credentials are 256-bit random values shown only in the create/rotate response. The panel stores only their SHA-256 digests. Never log or commit returned tokens. The daemon requires HTTPS for remote panel URLs and permits HTTP only for loopback development. User authentication, RBAC, rate limiting, audit logging, and OpenAPI generation remain future work; protect the bootstrap routes behind TLS and network controls.
+New credentials are 256-bit random values shown only in the create/rotate response. The panel stores only their SHA-256 digests. Never log or commit returned tokens. The daemon requires HTTPS for remote panel URLs and permits HTTP only for loopback development. RBAC enforcement, rate limiting, audit logging, and OpenAPI generation remain future work; protect bootstrap routes behind TLS and network controls.
