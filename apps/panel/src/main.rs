@@ -177,6 +177,12 @@ struct UserSummary {
 }
 
 #[derive(Deserialize)]
+struct ServerPermissionRequest {
+    username: String,
+    permission: String,
+}
+
+#[derive(Deserialize)]
 struct AuditQuery {
     limit: Option<u16>,
 }
@@ -516,6 +522,10 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v1/users/:user_id/role", post(change_user_role))
         .route("/api/v1/users/:user_id/disable", post(disable_user))
         .route("/api/v1/audit", get(list_audit_events))
+        .route(
+            "/api/v1/servers/:server_id/permissions",
+            post(grant_server_permission).delete(revoke_server_permission),
+        )
         .route("/api/v1/nodes", get(list_nodes).post(register_node))
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/:server_id", get(get_server))
@@ -1092,6 +1102,91 @@ async fn write_audit_event(
     Ok(())
 }
 
+async fn grant_server_permission(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<ServerPermissionRequest>,
+) -> Result<StatusCode, ApiError> {
+    authorize_server_owner(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &server_id,
+    )
+    .await?;
+    validate_server_permission(&request.permission)?;
+    let server_uuid = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    let user_id = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM users WHERE username = ? COLLATE NOCASE AND disabled_at IS NULL",
+    )
+    .bind(request.username.trim())
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not find user"))?
+    .ok_or(ApiError(StatusCode::NOT_FOUND, "user not found"))?;
+    sqlx::query("INSERT INTO server_permissions (server_id, user_id, permission) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
+        .bind(server_uuid.to_string()).bind(user_id).bind(&request.permission).execute(&state.pool).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not grant permission"))?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "server.permission_grant",
+        "server",
+        Some(&server_id),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revoke_server_permission(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<ServerPermissionRequest>,
+) -> Result<StatusCode, ApiError> {
+    authorize_server_owner(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &server_id,
+    )
+    .await?;
+    validate_server_permission(&request.permission)?;
+    let server_uuid = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    let result = sqlx::query("DELETE FROM server_permissions WHERE server_id = ? AND user_id = (SELECT id FROM users WHERE username = ? COLLATE NOCASE) AND permission = ?")
+        .bind(server_uuid.to_string()).bind(request.username.trim()).bind(&request.permission).execute(&state.pool).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not revoke permission"))?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError(StatusCode::NOT_FOUND, "permission not found"));
+    }
+    audit_request(
+        &state.pool,
+        &headers,
+        "server.permission_revoke",
+        "server",
+        Some(&server_id),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn validate_server_permission(permission: &str) -> Result<(), ApiError> {
+    if matches!(
+        permission,
+        "view" | "console" | "console_input" | "power" | "config" | "files_read" | "files_write"
+    ) {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "unknown server permission",
+        ))
+    }
+}
+
 fn validate_role(role: &str) -> Result<(), ApiError> {
     if matches!(role, "admin" | "operator" | "readonly") {
         Ok(())
@@ -1233,7 +1328,14 @@ async fn create_console_ticket(
     Path(server_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<ConsoleTicket>, ApiError> {
-    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    authorize_server_access(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &server_id,
+        "console",
+    )
+    .await?;
     let server_id = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let exists = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM servers WHERE id = ?")
@@ -1290,7 +1392,14 @@ async fn send_console_input(
     headers: HeaderMap,
     Json(request): Json<ConsoleInputRequest>,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
-    authorize_writer(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    authorize_server_access(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &server_id,
+        "console_input",
+    )
+    .await?;
     let server_uuid = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let command = request.command.trim();
@@ -1548,7 +1657,14 @@ async fn queue_file_payload(
     payload: serde_json::Value,
     action: NodeCommandAction,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
-    authorize_writer(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    authorize_server_access(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &server_id,
+        "files_write",
+    )
+    .await?;
     let server_uuid = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let request: FileTransferRequest = serde_json::from_value(payload.clone())
@@ -1592,9 +1708,23 @@ async fn queue_file_operation(
     action: NodeCommandAction,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
     if matches!(action.as_str(), "file_list" | "file_read" | "file_download") {
-        authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+        authorize_server_access(
+            &state.pool,
+            &headers,
+            state.bootstrap_token.as_deref(),
+            &server_id,
+            "files_read",
+        )
+        .await?;
     } else {
-        authorize_writer(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+        authorize_server_access(
+            &state.pool,
+            &headers,
+            state.bootstrap_token.as_deref(),
+            &server_id,
+            "files_write",
+        )
+        .await?;
     }
     let server_uuid = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
@@ -1910,13 +2040,20 @@ async fn list_servers(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ServerSummary>>, ApiError> {
-    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
-    let rows = sqlx::query_as::<_, ServerSummaryRow>(&format!(
-        "SELECT {SERVER_SUMMARY_COLUMNS} FROM servers ORDER BY created_at DESC"
-    ))
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not list servers"))?;
+    let actor = authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    let query = if actor.role == "admin" {
+        format!("SELECT {SERVER_SUMMARY_COLUMNS} FROM servers ORDER BY created_at DESC")
+    } else {
+        format!("SELECT {SERVER_SUMMARY_COLUMNS} FROM servers WHERE owner_user_id = ? OR EXISTS (SELECT 1 FROM server_permissions WHERE server_id = servers.id AND user_id = ? AND permission = 'view') ORDER BY created_at DESC")
+    };
+    let mut request = sqlx::query_as::<_, ServerSummaryRow>(&query);
+    if actor.role != "admin" {
+        request = request.bind(&actor.id).bind(&actor.id);
+    }
+    let rows = request
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not list servers"))?;
     rows.into_iter()
         .map(server_summary)
         .collect::<Result<Vec<_>, _>>()
@@ -1928,7 +2065,14 @@ async fn get_server(
     Path(server_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<ServerDetail>, ApiError> {
-    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    authorize_server_access(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &server_id,
+        "view",
+    )
+    .await?;
     let server_id = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let row = sqlx::query_as::<_, (String, String, String, String, String, i64, i64, i64, Option<String>, Option<String>, String, String, Option<String>, Option<String>, String, String)>(
@@ -1992,7 +2136,14 @@ async fn get_server_metrics(
     headers: HeaderMap,
     Query(query): Query<MetricsRangeQuery>,
 ) -> Result<Json<Vec<ServerMetricPoint>>, ApiError> {
-    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    authorize_server_access(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &server_id,
+        "view",
+    )
+    .await?;
     let server_id = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let modifier = match query.range.as_deref().unwrap_or("1h") {
@@ -2090,7 +2241,7 @@ async fn create_server(
     headers: HeaderMap,
     Json(request): Json<CreateServerRequest>,
 ) -> Result<(StatusCode, Json<CreatedServerResponse>), ApiError> {
-    authorize_writer(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    let actor = authorize_writer(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     validate_server_request(&request)?;
     let online = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM nodes WHERE id = ? AND status = 'online' AND revoked_at IS NULL AND credential_hash IS NOT NULL",
@@ -2132,7 +2283,7 @@ async fn create_server(
         )
     })?;
     sqlx::query(
-        "INSERT INTO servers (id, node_id, name, image, memory_bytes, cpu_millis, process_limit, startup_command, environment_json, ports_json, status, last_command_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'installing', ?)",
+        "INSERT INTO servers (id, node_id, name, image, memory_bytes, cpu_millis, process_limit, startup_command, environment_json, ports_json, status, last_command_id, owner_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'installing', ?, ?)",
     )
     .bind(server_id.to_string())
     .bind(request.node_id.to_string())
@@ -2145,6 +2296,7 @@ async fn create_server(
     .bind(environment_json)
     .bind(ports_json)
     .bind(command_id.to_string())
+    .bind((actor.id != "bootstrap").then_some(actor.id))
     .execute(&mut *transaction)
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not create server record"))?;
@@ -2184,7 +2336,14 @@ async fn power_server(
     headers: HeaderMap,
     Json(request): Json<ServerPowerRequest>,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
-    authorize_writer(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    authorize_server_access(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &server_id,
+        "power",
+    )
+    .await?;
     let server_id = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let mut transaction = state.pool.begin().await.map_err(|_| {
@@ -2265,7 +2424,14 @@ async fn update_server_config(
     headers: HeaderMap,
     Json(request): Json<UpdateServerConfigRequest>,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
-    authorize_writer(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    authorize_server_access(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &server_id,
+        "config",
+    )
+    .await?;
     let server_id = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let row =
@@ -2770,6 +2936,23 @@ async fn get_node_command_status(
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read command status"))?
     .ok_or(ApiError(StatusCode::NOT_FOUND, "command not found"))?;
+    let permission = match row.2.as_str() {
+        "file_list" | "file_read" | "file_download" => "files_read",
+        "file_write" | "file_mkdir" | "file_delete" | "file_upload" | "file_rename"
+        | "file_move" | "file_copy" | "file_archive" | "file_extract" => "files_write",
+        "send_input" => "console_input",
+        "reconfigure" => "config",
+        "create" | "start" | "stop" | "restart" | "kill" => "power",
+        _ => "view",
+    };
+    authorize_server_access(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &row.1,
+        permission,
+    )
+    .await?;
     Ok(Json(CommandStatusResponse {
         command_id: Uuid::parse_str(&row.0)
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid command record"))?,
@@ -3008,6 +3191,63 @@ async fn authorize_writer(
         return Err(ApiError(StatusCode::FORBIDDEN, "operator role required"));
     }
     Ok(user)
+}
+
+async fn authorize_server_access(
+    pool: &SqlitePool,
+    headers: &HeaderMap,
+    bootstrap_token: Option<&str>,
+    server_id: &str,
+    permission: &str,
+) -> Result<AuthenticatedUser, ApiError> {
+    let actor = authorize_operator(pool, headers, bootstrap_token).await?;
+    if actor.role == "admin" {
+        return Ok(actor);
+    }
+    let server_uuid = Uuid::parse_str(server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    let allowed = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM servers WHERE id = ? AND (owner_user_id = ? OR EXISTS (SELECT 1 FROM server_permissions WHERE server_id = servers.id AND user_id = ? AND permission = ?))")
+        .bind(server_uuid.to_string()).bind(&actor.id).bind(&actor.id).bind(permission)
+        .fetch_one(pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not check server permission"))?;
+    if allowed != 1 {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "server not found or permission denied",
+        ));
+    }
+    Ok(actor)
+}
+
+async fn authorize_server_owner(
+    pool: &SqlitePool,
+    headers: &HeaderMap,
+    bootstrap_token: Option<&str>,
+    server_id: &str,
+) -> Result<AuthenticatedUser, ApiError> {
+    let actor = authorize_operator(pool, headers, bootstrap_token).await?;
+    if actor.role == "admin" {
+        return Ok(actor);
+    }
+    let owns = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM servers WHERE id = ? AND owner_user_id = ?",
+    )
+    .bind(server_id)
+    .bind(&actor.id)
+    .fetch_one(pool)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not check server owner",
+        )
+    })?;
+    if owns != 1 {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "server not found or owner permission required",
+        ));
+    }
+    Ok(actor)
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -3257,7 +3497,105 @@ mod tests {
         );
         assert_eq!(
             app.clone().oneshot(viewer_write).await.unwrap().status(),
-            StatusCode::FORBIDDEN
+            StatusCode::NOT_FOUND
+        );
+        let mut create_node = request(
+            "POST",
+            "/api/v1/nodes",
+            None,
+            Some(r#"{"name":"owned-node"}"#),
+        );
+        create_node
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+        let node = response_json(app.clone().oneshot(create_node).await.unwrap()).await;
+        let node_id = node["node_id"].as_str().unwrap().to_owned();
+        let node_token = node["token"].as_str().unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(request(
+                    "POST",
+                    &format!("/api/v1/nodes/{node_id}/heartbeat"),
+                    Some(node_token),
+                    Some(r#"{"protocol_version":1}"#)
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let server_body = serde_json::json!({"node_id":node_id,"name":"private-server","image":"ghcr.io/example/game:1","memory_bytes":536870912_u64,"cpu_millis":1000,"process_limit":256,"startup_command":null,"environment":{},"ports":[]}).to_string();
+        let mut create_server = request("POST", "/api/v1/servers", None, Some(&server_body));
+        create_server
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+        let created = response_json(app.clone().oneshot(create_server).await.unwrap()).await;
+        let server_id = created["server"]["id"].as_str().unwrap().to_owned();
+        let mut viewer_server_list = request("GET", "/api/v1/servers", None, None);
+        viewer_server_list.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&viewer_cookie).unwrap(),
+        );
+        assert!(
+            response_json(app.clone().oneshot(viewer_server_list).await.unwrap())
+                .await
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let mut grant_view = request(
+            "POST",
+            &format!("/api/v1/servers/{server_id}/permissions"),
+            None,
+            Some(r#"{"username":"viewer","permission":"view"}"#),
+        );
+        grant_view
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+        assert_eq!(
+            app.clone().oneshot(grant_view).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        let mut viewer_server_detail =
+            request("GET", &format!("/api/v1/servers/{server_id}"), None, None);
+        viewer_server_detail.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&viewer_cookie).unwrap(),
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(viewer_server_detail)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let mut grant_power = request(
+            "POST",
+            &format!("/api/v1/servers/{server_id}/permissions"),
+            None,
+            Some(r#"{"username":"viewer","permission":"power"}"#),
+        );
+        grant_power
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+        assert_eq!(
+            app.clone().oneshot(grant_power).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        let mut viewer_power = request(
+            "POST",
+            &format!("/api/v1/servers/{server_id}/power"),
+            None,
+            Some(r#"{"action":"start"}"#),
+        );
+        viewer_power.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&viewer_cookie).unwrap(),
+        );
+        assert_eq!(
+            app.clone().oneshot(viewer_power).await.unwrap().status(),
+            StatusCode::CONFLICT
         );
         let mut list_users = request("GET", "/api/v1/users", None, None);
         list_users
