@@ -221,7 +221,7 @@ struct ServerMetrics {
     network_tx_bytes: u64,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum NodeCommandAction {
     Create,
@@ -1669,6 +1669,28 @@ async fn queue_file_payload(
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let request: FileTransferRequest = serde_json::from_value(payload.clone())
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid server file paths"))?;
+    let backup_mutation = (action == NodeCommandAction::FileArchive
+        && request.destination.starts_with("backup:"))
+        || (action == NodeCommandAction::FileExtract && request.path.starts_with(".elyn_backups/"));
+    if backup_mutation {
+        let status = sqlx::query_scalar::<_, String>("SELECT status FROM servers WHERE id = ?")
+            .bind(server_uuid.to_string())
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not check server status",
+                )
+            })?
+            .ok_or(ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+        if status != "offline" {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "server must be offline to create or restore a backup",
+            ));
+        }
+    }
     if request.path.len() > 512
         || request.destination.len() > 512
         || request.path.contains('\0')

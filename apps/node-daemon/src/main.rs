@@ -431,6 +431,11 @@ async fn poll_and_run_command(
             | NodeCommandAction::FileDelete
             | NodeCommandAction::FileDownload
             | NodeCommandAction::FileUpload
+            | NodeCommandAction::FileRename
+            | NodeCommandAction::FileMove
+            | NodeCommandAction::FileCopy
+            | NodeCommandAction::FileArchive
+            | NodeCommandAction::FileExtract
     ) {
         run_file_command(&command).await
     } else {
@@ -468,14 +473,36 @@ async fn run_file_command(
     let root = env::var_os("ELYNS_SERVER_ROOT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/var/lib/elynfaahost/servers"));
+    let backup_root = env::var_os("ELYNS_BACKUP_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/var/lib/elynfaahost/backups"));
     let files = elynfaahost_node_daemon::files::ServerFiles::new(&root, command.server_id)
         .map_err(|_| elynfaahost_node_daemon::runtime::RuntimeError::DataDirectory)?;
+    let backups =
+        elynfaahost_node_daemon::files::ServerBackups::new(&backup_root, command.server_id)
+            .map_err(|_| elynfaahost_node_daemon::runtime::RuntimeError::DataDirectory)?;
     let path = command.file_path.as_deref().ok_or(
         elynfaahost_node_daemon::runtime::RuntimeError::InvalidSpec(
             "file operation path is missing",
         ),
     )?;
     match command.action {
+        NodeCommandAction::FileList if path == ".elyn_backups" => Ok(Some(serde_json::to_value(
+            backups
+                .list()
+                .map_err(|_| {
+                    elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
+                        "list server backups",
+                    )
+                })?
+                .into_iter()
+                .map(|backup| elynfaahost_node_daemon::files::FileEntry {
+                    name: format!("{}.tar", backup.id),
+                    kind: "file",
+                    size_bytes: backup.size_bytes,
+                })
+                .collect::<Vec<_>>(),
+        )?)),
         NodeCommandAction::FileList => Ok(Some(serde_json::to_value(files.list(path).map_err(
             |_| {
                 elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed("list server files")
@@ -505,6 +532,17 @@ async fn run_file_command(
             Ok(Some(serde_json::json!({"created": true})))
         }
         NodeCommandAction::FileDelete => {
+            if let Some(id) = path
+                .strip_prefix(".elyn_backups/")
+                .and_then(|name| name.strip_suffix(".tar"))
+            {
+                backups.delete(id).map_err(|_| {
+                    elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
+                        "delete server backup",
+                    )
+                })?;
+                return Ok(Some(serde_json::json!({"deleted": true})));
+            }
             files.delete(path).map_err(|_| {
                 elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
                     "delete server file",
@@ -574,6 +612,14 @@ async fn run_file_command(
                     "archive destination is missing",
                 ),
             )?;
+            if let Some(id) = destination.strip_prefix("backup:") {
+                let backup = backups.create(&files, id).map_err(|_| {
+                    elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
+                        "create server backup",
+                    )
+                })?;
+                return Ok(Some(serde_json::to_value(backup)?));
+            }
             files.create_archive(path, destination).map_err(|_| {
                 elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
                     "create server archive",
@@ -587,6 +633,17 @@ async fn run_file_command(
                     "extract destination is missing",
                 ),
             )?;
+            if let Some(id) = path
+                .strip_prefix(".elyn_backups/")
+                .and_then(|name| name.strip_suffix(".tar"))
+            {
+                backups.restore(&files, id).map_err(|_| {
+                    elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
+                        "restore server backup",
+                    )
+                })?;
+                return Ok(Some(serde_json::json!({"restored": true})));
+            }
             files.extract_archive(path, destination).map_err(|_| {
                 elynfaahost_node_daemon::runtime::RuntimeError::OperationFailed(
                     "extract server archive",

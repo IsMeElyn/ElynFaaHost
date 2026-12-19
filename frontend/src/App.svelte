@@ -317,11 +317,13 @@
     const response = await adminFetch<{ command_id: string }>(`/api/v1/servers/${selectedServer.id}/files/${operation}`, {
       method: 'POST', body: JSON.stringify(['rename', 'move', 'copy', 'archive', 'extract'].includes(operation) ? { path, destination } : operation === 'write' ? { path, content } : operation === 'upload' ? { path, content_base64: content } : { path })
     });
-    for (let attempt = 0; attempt < 140; attempt += 1) {
+    const longBackupOperation = (operation === 'archive' && destination?.startsWith('backup:')) || (operation === 'extract' && path.startsWith('.elyn_backups/'));
+    const maxAttempts = longBackupOperation ? 3600 : 140;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       const status = await adminFetch<{ status: string; error: string | null; result: unknown }>(`/api/v1/nodes/${selectedServer.node_id}/commands/${response.command_id}`);
       if (status.status === 'succeeded') return status.result;
       if (status.status === 'failed') throw new Error(status.error ?? 'Operasi file gagal di node.');
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await new Promise((resolve) => setTimeout(resolve, longBackupOperation ? 1000 : 500));
     }
     throw new Error('Node belum menyelesaikan operasi file. Coba refresh sebentar lagi.');
   }
@@ -443,13 +445,11 @@
   async function createPersistentBackup() {
     filesBusy = true;
     adminError = '';
-    const stamp = new Date().toISOString().replace(/[-:.]/g, '');
-    const destination = `.elyn_backups/backup-${stamp}.tar`;
+    const destination = `backup:${crypto.randomUUID()}`;
     try {
-      try { await runFileOperation('mkdir', '.elyn_backups'); } catch { /* Directory already exists. */ }
-      await runFileOperation('archive', '', undefined, destination);
+      const backup = await runFileOperation('archive', '', undefined, destination) as { id: string };
       await listServerFiles('.elyn_backups');
-      adminNotice = `Backup ${destination.split('/').at(-1)} created.`;
+      adminNotice = `Backup ${backup.id}.tar created.`;
     } catch (error) {
       adminError = error instanceof Error ? error.message : 'Could not create backup.';
     } finally { filesBusy = false; }
@@ -459,7 +459,7 @@
     const source = filePath ? `${filePath}/${entry.name}` : entry.name;
     const isBackup = source.startsWith('.elyn_backups/');
     if (isBackup && !window.confirm(`Restore ${entry.name} into the server data directory? Existing files with matching names will be replaced.`)) return;
-    const destination = window.prompt(isBackup ? 'Restore into directory (leave blank for server root)' : 'Extract into directory', isBackup ? '' : filePath);
+    const destination = isBackup ? '' : window.prompt('Extract into directory', filePath);
     if (destination === null) return;
     filesBusy = true;
     try { await runFileOperation('extract', source, undefined, destination); await listServerFiles(); adminNotice = `Archive ${source} extracted.`; }
@@ -669,9 +669,9 @@
                 <form class="console-input" on:submit={sendConsoleCommand}><span>$</span><input bind:value={consoleCommand} disabled={authRole === 'readonly' || selectedServer.status !== 'running'} maxlength="1024" placeholder="Send a command to the server console" aria-label="Console command" /><button class="primary-button" disabled={authRole === 'readonly' || selectedServer.status !== 'running' || !consoleCommand.trim()}>Send</button></form>
               </article>
               <article class="panel file-panel">
-                <div class="panel-heading"><div><h3>Files & backups</h3><p>Persistent server snapshots stored on the node · current archive limits: 1 MiB and 500 entries</p></div><div class="file-toolbar"><input aria-label="Directory path" placeholder="/" bind:value={filePath} /><button class="quiet-button bordered" disabled={filesBusy} on:click={() => listServerFiles()}>Load</button><button class="quiet-button bordered" disabled={filesBusy || !filePath} on:click={() => listServerFiles(filePath.split('/').slice(0, -1).join('/'))}>Up</button><button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={createPersistentBackup}>Create backup</button><button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={createServerDirectory}>New directory</button><button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={archiveCurrentDirectory}>Create tar</button><label class="quiet-button bordered">Upload<input type="file" hidden disabled={filesBusy || authRole === 'readonly'} on:change={uploadServerFile} /></label></div></div>
+                <div class="panel-heading"><div><h3>Files & backups</h3><p>Streaming backups up to 100 GiB and 100,000 entries · server must be offline</p></div><div class="file-toolbar"><input aria-label="Directory path" placeholder="/" bind:value={filePath} /><button class="quiet-button bordered" disabled={filesBusy} on:click={() => listServerFiles()}>Load</button><button class="quiet-button bordered" disabled={filesBusy || !filePath} on:click={() => listServerFiles(filePath.split('/').slice(0, -1).join('/'))}>Up</button><button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly' || selectedServer.status !== 'offline'} on:click={createPersistentBackup}>Create backup</button><button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={createServerDirectory}>New directory</button><button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={archiveCurrentDirectory}>Create tar</button><label class="quiet-button bordered">Upload<input type="file" hidden disabled={filesBusy || authRole === 'readonly'} on:change={uploadServerFile} /></label></div></div>
                 <div class="file-browser">
-                  <div class="file-entries">{#if fileEntries.length === 0}<p class="console-empty">Load a directory to browse server files.</p>{/if}{#each fileEntries as entry}<div class="file-entry"><button class="file-entry-open" disabled={filesBusy || (entry.kind !== 'file' && entry.kind !== 'directory')} on:click={() => openServerFile(entry)}><span>{entry.kind === 'directory' ? '▸' : entry.kind === 'file' ? '·' : '×'} {entry.name}</span><small>{entry.kind === 'file' ? `${entry.size_bytes} bytes` : entry.kind}</small></button>{#if entry.kind === 'file'}<button class="quiet-button bordered" disabled={filesBusy} on:click={() => downloadServerFile(entry)}>Download</button><button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={() => transferServerEntry('copy', entry)}>Copy</button>{#if entry.name.toLowerCase().endsWith('.tar')}<button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={() => extractServerArchive(entry)}>{filePath === '.elyn_backups' ? 'Restore backup' : 'Extract'}</button>{/if}{/if}{#if entry.kind === 'file' || entry.kind === 'directory'}<button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={() => transferServerEntry('rename', entry)}>Rename</button><button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={() => transferServerEntry('move', entry)}>Move</button>{/if}<button class="danger-button" disabled={filesBusy || entry.kind === 'other'} on:click={() => deleteServerEntry(entry)}>Delete</button></div>{/each}</div>
+                  <div class="file-entries">{#if fileEntries.length === 0}<p class="console-empty">Load a directory to browse server files.</p>{/if}{#each fileEntries as entry}<div class="file-entry"><button class="file-entry-open" disabled={filesBusy || (entry.kind !== 'file' && entry.kind !== 'directory')} on:click={() => openServerFile(entry)}><span>{entry.kind === 'directory' ? '▸' : entry.kind === 'file' ? '·' : '×'} {entry.name}</span><small>{entry.kind === 'file' ? `${entry.size_bytes} bytes` : entry.kind}</small></button>{#if entry.kind === 'file' && filePath !== '.elyn_backups'}<button class="quiet-button bordered" disabled={filesBusy} on:click={() => downloadServerFile(entry)}>Download</button><button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={() => transferServerEntry('copy', entry)}>Copy</button>{/if}{#if entry.kind === 'file' && entry.name.toLowerCase().endsWith('.tar')}<button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly' || (filePath === '.elyn_backups' && selectedServer.status !== 'offline')} on:click={() => extractServerArchive(entry)}>{filePath === '.elyn_backups' ? 'Restore backup' : 'Extract'}</button>{/if}{#if (entry.kind === 'file' || entry.kind === 'directory') && filePath !== '.elyn_backups'}<button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={() => transferServerEntry('rename', entry)}>Rename</button><button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={() => transferServerEntry('move', entry)}>Move</button>{/if}<button class="danger-button" disabled={filesBusy || entry.kind === 'other'} on:click={() => deleteServerEntry(entry)}>{filePath === '.elyn_backups' ? 'Delete backup' : 'Delete'}</button></div>{/each}</div>
                   {#if openedFile}<div class="file-editor"><div class="file-editor-heading"><code>{openedFile}</code><button class="primary-button" disabled={filesBusy || authRole === 'readonly'} on:click={saveServerFile}>{filesBusy ? 'Working…' : 'Save'}</button></div><textarea aria-label="File contents" bind:value={fileContent} rows="14" spellcheck="false"></textarea></div>{/if}
                 </div>
               </article>

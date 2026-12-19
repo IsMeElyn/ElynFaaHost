@@ -1,7 +1,7 @@
 use serde::Serialize;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{copy, Read, Write},
     path::{Component, Path, PathBuf},
 };
 use uuid::Uuid;
@@ -9,6 +9,8 @@ use uuid::Uuid;
 const MAX_ENTRIES: usize = 500;
 const MAX_TEXT_BYTES: u64 = 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 500;
+const MAX_BACKUP_ENTRIES: usize = 100_000;
+const MAX_BACKUP_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FileError {
@@ -27,6 +29,220 @@ pub struct FileEntry {
     pub name: String,
     pub kind: &'static str,
     pub size_bytes: u64,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct BackupEntry {
+    pub id: String,
+    pub size_bytes: u64,
+    pub created_at_unix: u64,
+}
+
+pub struct ServerBackups {
+    root: PathBuf,
+}
+
+impl ServerBackups {
+    pub fn new(backup_root: &Path, server_id: Uuid) -> Result<Self, FileError> {
+        fs::create_dir_all(backup_root).map_err(map_io)?;
+        let canonical_backup_root = fs::canonicalize(backup_root).map_err(map_io)?;
+        let root = canonical_backup_root.join(server_id.to_string());
+        fs::create_dir_all(&root).map_err(map_io)?;
+        let canonical_root = fs::canonicalize(&root).map_err(map_io)?;
+        if !canonical_root.starts_with(&canonical_backup_root) || !canonical_root.is_dir() {
+            return Err(FileError::InvalidPath);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&canonical_root, fs::Permissions::from_mode(0o700))
+                .map_err(map_io)?;
+        }
+        Ok(Self {
+            root: canonical_root,
+        })
+    }
+
+    pub fn list(&self) -> Result<Vec<BackupEntry>, FileError> {
+        let mut backups = Vec::new();
+        for entry in fs::read_dir(&self.root).map_err(map_io)? {
+            let entry = entry.map_err(map_io)?;
+            let kind = entry.file_type().map_err(map_io)?;
+            let path = entry.path();
+            let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if !kind.is_file()
+                || kind.is_symlink()
+                || !valid_backup_id(id)
+                || path.extension().map_or(true, |ext| ext != "tar")
+            {
+                continue;
+            }
+            let metadata = entry.metadata().map_err(map_io)?;
+            let created_at_unix = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |duration| duration.as_secs());
+            backups.push(BackupEntry {
+                id: id.to_owned(),
+                size_bytes: metadata.len(),
+                created_at_unix,
+            });
+        }
+        backups.sort_by(|left, right| {
+            right
+                .created_at_unix
+                .cmp(&left.created_at_unix)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(backups)
+    }
+
+    pub fn delete(&self, id: &str) -> Result<(), FileError> {
+        let path = self.backup_path(id)?;
+        let metadata = fs::symlink_metadata(&path).map_err(map_io)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(FileError::NotRegularFile);
+        }
+        fs::remove_file(path).map_err(map_io).and_then(|()| {
+            File::open(&self.root)
+                .and_then(|directory| directory.sync_all())
+                .map_err(map_io)
+        })
+    }
+
+    pub fn create(&self, files: &ServerFiles, id: &str) -> Result<BackupEntry, FileError> {
+        let destination = self.backup_path(id)?;
+        let temporary = self.root.join(format!(".{id}-{}.tmp", Uuid::new_v4()));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(map_io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(map_io)?;
+        }
+        let result = files.write_backup_tar(file);
+        let file = match result {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
+        };
+        file.sync_all().map_err(map_io)?;
+        drop(file);
+        fs::hard_link(&temporary, &destination).map_err(|error| {
+            let _ = fs::remove_file(&temporary);
+            map_io(error)
+        })?;
+        fs::remove_file(&temporary).map_err(map_io)?;
+        File::open(&self.root)
+            .map_err(map_io)?
+            .sync_all()
+            .map_err(map_io)?;
+        let metadata = fs::metadata(&destination).map_err(map_io)?;
+        let created_at_unix = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_secs());
+        Ok(BackupEntry {
+            id: id.to_owned(),
+            size_bytes: metadata.len(),
+            created_at_unix,
+        })
+    }
+
+    pub fn restore(&self, files: &ServerFiles, id: &str) -> Result<(), FileError> {
+        let path = self.backup_path(id)?;
+        let canonical_source = fs::canonicalize(path).map_err(map_io)?;
+        if !canonical_source.starts_with(&self.root) {
+            return Err(FileError::InvalidPath);
+        }
+        let source = File::open(canonical_source).map_err(map_io)?;
+        if !source.metadata().map_err(map_io)?.is_file() {
+            return Err(FileError::NotRegularFile);
+        }
+        let mut total = 0_u64;
+        let mut count = 0_usize;
+        for item in tar::Archive::new(source).entries().map_err(map_io)? {
+            count += 1;
+            if count > MAX_BACKUP_ENTRIES {
+                return Err(FileError::TooManyEntries);
+            }
+            let item = item.map_err(map_io)?;
+            let relative = item.path().map_err(map_io)?.into_owned();
+            validate_relative(&relative)?;
+            let relative = relative.to_str().ok_or(FileError::InvalidPath)?.to_owned();
+            if item.header().entry_type().is_dir() {
+                files.create_directories(&relative)?;
+                continue;
+            }
+            if !item.header().entry_type().is_file() {
+                return Err(FileError::InvalidPath);
+            }
+            let expected = item.size();
+            total = total.checked_add(expected).ok_or(FileError::TooLarge)?;
+            if total > MAX_BACKUP_BYTES {
+                return Err(FileError::TooLarge);
+            }
+            let (parent, name) = files.open_parent(&relative)?;
+            let base = descriptor_path(&parent)?;
+            let target = base.join(name);
+            if let Ok(metadata) = fs::symlink_metadata(&target) {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(FileError::NotRegularFile);
+                }
+            }
+            let temporary = base.join(format!(".elynfaahost-restore-{}.tmp", Uuid::new_v4()));
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .map_err(map_io)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                output
+                    .set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(map_io)?;
+            }
+            let copied =
+                copy(&mut item.take(expected.saturating_add(1)), &mut output).map_err(map_io)?;
+            if copied != expected {
+                let _ = fs::remove_file(&temporary);
+                return Err(FileError::Io);
+            }
+            output.sync_all().map_err(map_io)?;
+            drop(output);
+            if let Err(error) = fs::rename(&temporary, &target) {
+                let _ = fs::remove_file(&temporary);
+                return Err(map_io(error));
+            }
+            File::open(&base)
+                .map_err(map_io)?
+                .sync_all()
+                .map_err(map_io)?;
+        }
+        Ok(())
+    }
+
+    fn backup_path(&self, id: &str) -> Result<PathBuf, FileError> {
+        if !valid_backup_id(id) {
+            return Err(FileError::InvalidPath);
+        }
+        Ok(self.root.join(format!("{id}.tar")))
+    }
+}
+
+fn valid_backup_id(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok() && id.len() == 36
 }
 
 pub struct ServerFiles {
@@ -224,6 +440,88 @@ impl ServerFiles {
             return Err(FileError::TooLarge);
         }
         self.write_bytes(destination, &bytes)
+    }
+
+    fn write_backup_tar(&self, file: File) -> Result<File, FileError> {
+        let mut builder = tar::Builder::new(file);
+        let mut count = 0_usize;
+        let mut total = 0_u64;
+        self.append_backup_directory(
+            &mut builder,
+            &self.root,
+            Path::new(""),
+            &mut count,
+            &mut total,
+        )?;
+        builder.finish().map_err(map_io)?;
+        builder.into_inner().map_err(map_io)
+    }
+
+    fn append_backup_directory<W: Write>(
+        &self,
+        builder: &mut tar::Builder<W>,
+        source: &Path,
+        archive_path: &Path,
+        count: &mut usize,
+        total: &mut u64,
+    ) -> Result<(), FileError> {
+        for entry in fs::read_dir(source).map_err(map_io)? {
+            let entry = entry.map_err(map_io)?;
+            if archive_path.as_os_str().is_empty() && entry.file_name() == ".elyn_backups" {
+                continue;
+            }
+            *count += 1;
+            if *count > MAX_BACKUP_ENTRIES {
+                return Err(FileError::TooManyEntries);
+            }
+            let kind = entry.file_type().map_err(map_io)?;
+            if kind.is_symlink() || (!kind.is_file() && !kind.is_dir()) {
+                return Err(FileError::NotRegularFile);
+            }
+            let relative = archive_path.join(entry.file_name());
+            if kind.is_dir() {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_size(0);
+                header.set_mode(0o700);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, &relative, std::io::empty())
+                    .map_err(map_io)?;
+                let directory = File::open(entry.path()).map_err(map_io)?;
+                if !directory.metadata().map_err(map_io)?.is_dir() {
+                    return Err(FileError::NotDirectory);
+                }
+                self.ensure_open_path_is_inside(&directory)?;
+                self.append_backup_directory(
+                    builder,
+                    &descriptor_path(&directory)?,
+                    &relative,
+                    count,
+                    total,
+                )?;
+            } else {
+                let canonical = fs::canonicalize(entry.path()).map_err(map_io)?;
+                if !canonical.starts_with(&self.root) {
+                    return Err(FileError::InvalidPath);
+                }
+                let mut file = File::open(canonical).map_err(map_io)?;
+                self.ensure_open_path_is_inside(&file)?;
+                let size = file.metadata().map_err(map_io)?.len();
+                *total = total.checked_add(size).ok_or(FileError::TooLarge)?;
+                if *total > MAX_BACKUP_BYTES {
+                    return Err(FileError::TooLarge);
+                }
+                let mut header = tar::Header::new_gnu();
+                header.set_size(size);
+                header.set_mode(0o600);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, &relative, &mut file)
+                    .map_err(map_io)?;
+            }
+        }
+        Ok(())
     }
 
     fn append_archive_directory(

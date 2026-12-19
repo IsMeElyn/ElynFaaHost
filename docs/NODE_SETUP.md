@@ -24,6 +24,7 @@ Node administration endpoints are listed in [API.md](API.md). Rotating the token
 | `RUST_LOG` | no | Tracing filter; default `info` |
 | `ELYNS_DOCKER_SOCKET` | no | Docker Engine Unix socket; default `/var/run/docker.sock` |
 | `ELYNS_SERVER_ROOT` | no | Host data root; default `/var/lib/elynfaahost/servers` |
+| `ELYNS_BACKUP_ROOT` | no | Streaming backup root; default `/var/lib/elynfaahost/backups`. Mount a separate disk or remote filesystem here for off-node copies. |
 | `ELYNS_CONTAINER_UID_GID` | no | Container process UID:GID; default `1000:1000`, root is rejected |
 
 Start with `cargo run -p elynfaahost-node-daemon`. The process logs the node UUID and heartbeat failures, never the token. It exits on invalid config and handles Ctrl+C. Keep the token in a root-readable environment file or a secret manager; do not put it in shell history or service logs.
