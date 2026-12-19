@@ -1,5 +1,18 @@
 # Testing
 
-The panel tests health, bootstrap-token disablement, node registration, heartbeat authentication, credential rotation, revocation, and command queue authorization/acknowledgment. The daemon tests URL policy, lifecycle retry safety, Docker container hardening/resource limits, unsafe configuration rejection, and symlink escape protection. Run `cargo fmt --all -- --check`, `cargo check --workspace -j 1`, `cargo test --workspace -j 1`, and `cargo clippy --workspace --all-targets -j 1 -- -D warnings`. In `frontend/`, run `npm run check` and `npm run build`. Installer checks are `shellcheck -x scripts/install.sh scripts/lib/*.sh`, `bash -n scripts/install.sh scripts/lib/*.sh`, and `bash scripts/install.sh --dry-run`.
+Run the workspace and frontend checks from the repository root:
 
-At the Phase 2 checkpoint, Rust workspace tests passed (4 panel, 6 daemon tests) using one Cargo build job. The current Phase 3 server API changes have passed `cargo check` and Clippy; rerun the workspace tests before merging. Frontend `npm run check` and `npm run build` pass. A prior live panel/daemon round trip verified node registration and heartbeat. Docker Engine is unavailable in the current environment, so command execution has not had a live Engine integration test. Installer behavioral tests are required before any host-changing behavior is introduced.
+```sh
+cargo fmt --all -- --check
+cargo check --workspace
+cargo test --workspace -j 2
+cargo clippy --workspace --all-targets -- -D warnings
+cd frontend
+npm ci
+npm run check
+npm run build
+```
+
+For a local install/use smoke test, run `bash scripts/install.sh --dry-run` and `bash scripts/smoke-test.sh`. The smoke test creates an isolated temporary SQLite database and verifies panel startup/migrations, initial admin setup, login/session auth, scoped API token use, denial of a write through a read token, and immediate token revocation.
+
+Current environment verification: 21 Rust tests pass; installer diagnostics pass; panel smoke flow passes; Svelte checks/build pass. A real Docker Engine and a live MySQL/MariaDB server were not available, so container lifecycle, node enrollment against Docker, and database provisioning require additional host-backed integration verification. Performance profiling and a dedicated security review remain Phase 7 work.

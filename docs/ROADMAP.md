@@ -8,4 +8,4 @@
 6. **Advanced operations:** streaming backup/restore, recurring schedules and retention, per-node port allocation tracking, and image-based server templates are implemented. Per-server database management and scoped API tokens remain before Phase 7. Subscriptions and SFTP remain in the broader product backlog.
 7. **Production:** installer/deployment workflows, recovery, integration tests, performance and security review.
 
-This is a plan; Phase 1 and Phase 2 are implemented. Phase 3 is in progress. See `PROJECT_STATUS.md` for verification limits.
+This roadmap records the master plan. Phases 1–6 have implementations; Phase 7 production readiness is active. See `PROJECT_STATUS.md` and `INSTALLATION.md` for working install/use verification and the remaining deployment work.

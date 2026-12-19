@@ -1,10 +1,12 @@
 # Quickstart
 
-This is a developer preview, not a production panel.
+For a supported local evaluation install, prerequisites, admin setup, and the automated smoke test, follow [INSTALLATION.md](INSTALLATION.md).
 
-1. Install stable Rust/Cargo and Node.js/npm. If needed, load Rustup into the current shell with `source ~/.cargo/env`.
-2. Start the API from the repository root with `cargo run -p elynfaahost-panel`.
-3. In another terminal, run `cd frontend && npm install && npm run dev`.
-4. Open the Vite URL printed in the terminal. The dashboard fetches the API health route through Vite's development proxy at `http://127.0.0.1:8080/api/v1/health`.
+Minimal manual start from the repository root:
 
-Server inventory and monitoring cards remain empty until later milestones.
+```sh
+export ELYNS_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
+cargo run -p elynfaahost-panel
+```
+
+Then in another terminal run `cd frontend && npm ci && npm run dev` and open Vite's local URL. The first login creates the administrator using the bootstrap token. For node enrollment and Docker-backed game servers, follow [NODE_SETUP.md](NODE_SETUP.md); the panel alone does not provide a container runtime.

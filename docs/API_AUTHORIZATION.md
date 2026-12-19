@@ -1,9 +1,7 @@
 # API authorization
 
-User authentication and granular server authorization are not implemented. The health endpoint is unauthenticated; node administration routes use the bootstrap secret, and heartbeat routes use per-node credentials. Before adding customer resources, verify identity, ownership, and server state on every API, WebSocket, and daemon path.
+The panel supports initial administrator setup, account sessions, `admin`/`operator`/`readonly` roles, server ownership and granular server permissions, and scoped API tokens. Node daemon routes use separate per-node credentials. See [API.md](API.md), [SECURITY.md](SECURITY.md), and [INSTALLATION.md](INSTALLATION.md).
 
-## Scoped API tokens
+API tokens are managed with `GET`/`POST /api/v1/auth/tokens` and `DELETE /api/v1/auth/tokens/:token_id`. Scope is capped by account role: read-only users issue `read`, operators issue `read` or `write`, and admins may also issue `admin`. Tokens are stored as hashes, may expire after 1–365 days, and their secret appears only once. Server actions still require the owner's existing server permission. A `read` scope cannot perform write operations.
 
-Authenticated users can manage their own API tokens with `GET`/`POST /api/v1/auth/tokens` and `DELETE /api/v1/auth/tokens/:token_id`. A create request accepts a name, one scope (`read`, `write`, or `admin`), and optional `expires_in_days` from 1 to 365. The raw bearer secret is returned only once; the database stores its SHA-256 digest. Send it as `Authorization: Bearer <token>`.
-
-Scopes are capped by the account role: read-only users can issue `read`, operators can issue `read` or `write`, and administrators can also issue `admin`. Read tokens are limited to viewing server data; write tokens can perform server actions allowed by that user's existing permissions. Admin tokens still require an administrator account. Revoking a token takes effect immediately.
+Unauthenticated API access is limited to health, auth status/login/setup, and the one-time WebSocket ticket flow after authenticated authorization. Keep the panel behind TLS and network access controls when accessed remotely.

@@ -1,3 +1,3 @@
 # Architecture
 
-The project architecture and target component boundaries are documented in the [root architecture overview](../ARCHITECTURE.md). The implementation contains the panel foundation, node heartbeat client, isolated Docker adapter, and authenticated lifecycle command queue; customer-facing server management remains Phase 3 work.
+The project architecture and target component boundaries are documented in the [root architecture overview](../ARCHITECTURE.md). The panel, Svelte UI, authenticated node daemon, Docker runtime, account/server permissions, backup and database features are implemented. Phase 7 is focused on repeatable installation, upgrades, and environment-backed deployment verification.

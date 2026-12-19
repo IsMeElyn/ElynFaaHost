@@ -1,6 +1,6 @@
 # Documentation
 
-The project is in Phase 6. See [PROJECT_STATUS.md](../PROJECT_STATUS.md) for implemented features, remaining work, and environment-dependent verification limits. The full product requirements are kept in [PROJECT_SPECIFICATION.md](PROJECT_SPECIFICATION.md).
+The project is in Phase 7. See [PROJECT_STATUS.md](../PROJECT_STATUS.md) and [INSTALLATION.md](INSTALLATION.md) for supported local evaluation, remaining work, and environment-dependent verification limits. The full product requirements are kept in [PROJECT_SPECIFICATION.md](PROJECT_SPECIFICATION.md).
 
 - [Installation](INSTALLATION.md) and [quickstart](QUICKSTART.md)
 - [Architecture](ARCHITECTURE.md), [development](DEVELOPMENT.md), and [configuration](CONFIGURATION.md)

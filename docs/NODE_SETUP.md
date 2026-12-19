@@ -1,8 +1,6 @@
 # Node setup
 
-# Node setup
-
-The daemon sends heartbeats and includes a local Docker runtime adapter. Server operations are not yet connected to panel commands or APIs.
+The daemon sends authenticated heartbeats and processes queued server lifecycle, configuration, console, and file commands using the local Docker runtime adapter. A reachable Docker Engine is required to run game servers.
 
 ## Provision on the panel
 
@@ -29,4 +27,4 @@ Node administration endpoints are listed in [API.md](API.md). Rotating the token
 
 Start with `cargo run -p elynfaahost-node-daemon`. The process logs the node UUID and heartbeat failures, never the token. It exits on invalid config and handles Ctrl+C. Keep the token in a root-readable environment file or a secret manager; do not put it in shell history or service logs.
 
-Run `cargo run -p elynfaahost-node-daemon -- --check-runtime` to verify the local Engine is reachable. On each heartbeat, the daemon checks for one queued command and reports its result. Server creation and start/stop/restart/kill actions are available through the operator API and dashboard. The service account needs access to the Docker socket and server data root; Docker socket access grants broad host control. The panel does not yet mark nodes offline after missed heartbeats, and no systemd unit or customer accounts exist.
+Run `cargo run -p elynfaahost-node-daemon -- --check-runtime` to verify the local Engine is reachable before enrollment. On each heartbeat, the daemon checks for one queued command and reports its result. Server creation and start/stop/restart/kill actions are available through the dashboard. The service account needs access to the Docker socket and server data root; Docker socket access grants broad host control. Production service installation and systemd unit generation are not implemented yet.

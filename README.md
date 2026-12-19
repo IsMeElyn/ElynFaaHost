@@ -4,7 +4,7 @@ ElynFaaHost is a lightweight game server management platform. Its first mileston
 
 ## Development status
 
-Phase 2 implementation is complete; Phase 3 server management is in progress. See [PROJECT_STATUS.md](PROJECT_STATUS.md), [HANDOVER.md](HANDOVER.md), and [docs/README.md](docs/README.md) for scope and verification status.
+Phases 1–6 are implemented; Phase 7 production readiness is in progress. See [PROJECT_STATUS.md](PROJECT_STATUS.md), [HANDOVER.md](HANDOVER.md), and [docs/README.md](docs/README.md) for scope and verification status.
 
 ## Development
 
@@ -14,7 +14,7 @@ The panel reads `ELYNS_HOST`, `ELYNS_PORT`, `ELYNS_DATABASE_URL`, and optional `
 
 ## Installer
 
-The repository installer currently supports read-only diagnostics and dry-run previews. It does not install packages or modify system services yet. Inspect it before use: `bash scripts/install.sh --dry-run`.
+For local evaluation, follow [docs/INSTALLATION.md](docs/INSTALLATION.md). The repository installer currently supports read-only diagnostics and dry-run previews; it does not install packages or modify system services. `bash scripts/smoke-test.sh` exercises panel startup and core authentication flows with temporary state.
 
 ## License
 

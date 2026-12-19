@@ -1,13 +1,14 @@
 # Configuration
 
-The panel reads environment variables directly at startup:
+The panel reads these environment variables at startup:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `ELYNS_HOST` | `127.0.0.1` | HTTP bind host |
 | `ELYNS_PORT` | `8080` | HTTP port |
-| `ELYNS_DATABASE_URL` | `sqlite://data/elynfaahost.db?mode=rwc` | SQLx SQLite URL |
-| `ELYNS_BOOTSTRAP_TOKEN` | unset | Enables node provisioning when at least 32 characters; treat as an administrator secret |
+| `ELYNS_DATABASE_URL` | `sqlite://data/elynfaahost.db?mode=rwc` | SQLx SQLite URL; local parent directories are created |
+| `ELYNS_BOOTSTRAP_TOKEN` | unset | Required for initial admin setup and node provisioning; must be at least 32 characters |
+| `ELYNS_SERVER_DATABASE_URL` | unset | Optional MySQL/MariaDB pool for per-server database provisioning; details in [DATABASE.md](DATABASE.md) |
 | `RUST_LOG` | `info` | Tracing filter |
 
-The current implementation creates the parent directory for a local SQLite URL. Node management routes require the bootstrap token; user authentication/RBAC is not implemented. Do not expose the panel without TLS and strict network access controls.
+The panel uses account login, role checks, per-server permissions, and session cookies. Keep it bound to loopback for local evaluation. Remote deployment requires TLS termination and strict network access controls. See [NODE_SETUP.md](NODE_SETUP.md) for daemon configuration.
