@@ -11,7 +11,7 @@ bash scripts/install.sh --dry-run
 sudo bash scripts/install.sh
 ```
 
-The default source ref is `feature/docker-runtime`; override with `--ref`. The installer refuses to overwrite an existing `/opt/elynfaahost` checkout. It asks for confirmation before installing packages or enabling services. To use the GitHub source directly, download and inspect the script before running it:
+The default source ref is `feature/docker-runtime`; override with `--ref`. The installer refuses to overwrite unrelated data and checks that the selected panel port is free before making changes. It asks for confirmation before installing packages or enabling services. A partial install caused by a busy port can be continued with `--resume` after freeing the port. To use the GitHub source directly, download and inspect the script before running it:
 
 ```sh
 curl -fsSLo /tmp/elynfaahost-install.sh https://raw.githubusercontent.com/IsMeElyn/ElynFaaHost/feature/docker-runtime/scripts/install.sh

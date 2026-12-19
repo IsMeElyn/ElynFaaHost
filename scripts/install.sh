@@ -10,6 +10,7 @@ DRY_RUN=0
 SKIP_DOCKER=0
 ASSUME_YES=0
 REUSE_CHECKOUT=0
+RESUME=0
 
 usage() {
   cat <<'EOF'
@@ -25,6 +26,7 @@ Options:
   --host ADDRESS     Panel bind address (default: 127.0.0.1)
   --port PORT        Panel port (default: 8080)
   --skip-docker      Do not install/enable docker.io or enroll a local node
+  --resume           Resume node enrollment after a partial install
   -y, --yes          Skip the confirmation prompt (for unattended installs)
   -h, --help         Show this help
 
@@ -37,6 +39,7 @@ while (($#)); do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
     --skip-docker) SKIP_DOCKER=1 ;;
+    --resume) RESUME=1 ;;
     -y|--yes) ASSUME_YES=1 ;;
     --ref) (($# >= 2)) || { echo "--ref requires a value" >&2; exit 2; }; INSTALL_REF="$2"; shift ;;
     --prefix) (($# >= 2)) || { echo "--prefix requires a value" >&2; exit 2; }; PREFIX="$2"; shift ;;
@@ -50,6 +53,56 @@ done
 
 log() { printf '[elyn-installer] %s\n' "$*"; }
 fail() { printf '[elyn-installer] ERROR: %s\n' "$*" >&2; exit 1; }
+
+resume_install() {
+  ((EUID == 0)) || fail "run as root"
+  [[ -r /etc/elynfaahost/panel.env && -x /usr/local/bin/elynfaahost-panel ]] || fail "partial panel installation was not found"
+  [[ -r /etc/systemd/system/elynfaahost-panel.service ]] || fail "panel systemd unit is missing"
+  [[ -r /etc/systemd/system/elynfaahost-node.service ]] || fail "node systemd unit is missing; install did not configure a local Docker node"
+
+  local panel_port bootstrap_token busy healthy node_payload node_response node_values node_id node_token
+  panel_port="$(sed -n 's/^ELYNS_PORT=//p' /etc/elynfaahost/panel.env | head -n1)"
+  bootstrap_token="$(sed -n 's/^ELYNS_BOOTSTRAP_TOKEN=//p' /etc/elynfaahost/panel.env | head -n1)"
+  [[ "$panel_port" =~ ^[0-9]{1,5}$ && "$bootstrap_token" =~ ^[A-Fa-f0-9]{64}$ ]] || fail "installed panel configuration is invalid"
+
+  systemctl stop elynfaahost-panel.service || true
+  busy="$(ss -H -ltnp "sport = :$panel_port" 2>/dev/null || true)"
+  [[ -z "$busy" ]] || fail "port $panel_port is still occupied; stop that process, then rerun --resume: $busy"
+  systemctl reset-failed elynfaahost-panel.service || true
+  systemctl start elynfaahost-panel.service || fail "panel could not start; inspect journalctl -u elynfaahost-panel"
+
+  healthy=0
+  for _ in $(seq 1 60); do
+    if curl --silent --fail "http://127.0.0.1:${panel_port}/api/v1/health" >/dev/null; then healthy=1; break; fi
+    sleep 1
+  done
+  ((healthy == 1)) || fail "installed panel is not healthy; inspect journalctl -u elynfaahost-panel"
+
+  if [[ ! -r /etc/elynfaahost/node.env ]]; then
+    if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+      fail "Docker Engine is unavailable"
+    fi
+    log "Registering the local node"
+    node_payload="$(printf '{"name":"%s-%s"}' "$(hostname -s | tr -cd 'A-Za-z0-9_.-')" "$(uname -m)")"
+    node_response="$(curl --silent --show-error -X POST "http://127.0.0.1:${panel_port}/api/v1/nodes" -H "Authorization: Bearer $bootstrap_token" -H 'content-type: application/json' --data "$node_payload")" || fail "node registration request failed"
+    node_values="$(printf '%s' "$node_response" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["node_id"], d["token"])')" || fail "node registration was rejected: $node_response"
+    read -r node_id node_token <<<"$node_values"
+    cat > /etc/elynfaahost/node.env <<EOF
+ELYNS_PANEL_URL=http://127.0.0.1:$panel_port/
+ELYNS_NODE_ID=$node_id
+ELYNS_NODE_TOKEN=$node_token
+ELYNS_HEARTBEAT_INTERVAL_SECONDS=30
+ELYNS_DOCKER_SOCKET=/var/run/docker.sock
+ELYNS_SERVER_ROOT=/var/lib/elynfaahost/node/servers
+ELYNS_BACKUP_ROOT=/var/lib/elynfaahost/node/backups
+RUST_LOG=info
+EOF
+    chown root:root /etc/elynfaahost/node.env
+    chmod 0600 /etc/elynfaahost/node.env
+  fi
+  systemctl enable --now elynfaahost-node.service
+  log "Partial installation resumed. Dashboard: http://127.0.0.1:${panel_port}/"
+}
 
 [[ "$PANEL_PORT" =~ ^[0-9]{1,5}$ ]] || fail "port must be 1-65535"
 PANEL_PORT=$((10#$PANEL_PORT))
@@ -75,6 +128,11 @@ if ! command -v systemctl >/dev/null 2>&1 || [[ ! -d /run/systemd/system ]]; the
   fail "systemd is required"
 fi
 
+if ((RESUME)); then
+  resume_install
+  exit 0
+fi
+
 if ((DRY_RUN)); then
   log "Dry run for ${PRETTY_NAME:-$ID}; no changes will be made."
   if ((SKIP_DOCKER)); then
@@ -94,6 +152,10 @@ fi
 
 ((EUID == 0)) || fail "run as root (for example: sudo bash install.sh)"
 command -v apt-get >/dev/null || fail "apt-get is required on supported distributions"
+command -v ss >/dev/null || fail "ss is required to check the panel port"
+if ss -H -ltn "sport = :$PANEL_PORT" | grep -q .; then
+  fail "port $PANEL_PORT is already in use; stop its current listener before installing"
+fi
 if [[ -e "$PREFIX" ]]; then
   [[ -d "$PREFIX/.git" ]] || fail "$PREFIX exists and is not an ElynFaaHost Git checkout"
   [[ "$(git -C "$PREFIX" remote get-url origin 2>/dev/null || true)" == "$REPO_URL" ]] || fail "$PREFIX belongs to a different Git remote"
