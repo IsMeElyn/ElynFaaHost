@@ -129,6 +129,7 @@ pub enum RuntimeError {
     DataDirectory,
     EngineUnavailable,
     OperationFailed(&'static str),
+    OperationFailedDetail(&'static str, String),
 }
 
 impl std::fmt::Display for RuntimeError {
@@ -146,6 +147,9 @@ impl std::fmt::Display for RuntimeError {
             Self::EngineUnavailable => formatter.write_str("local Docker Engine is unavailable"),
             Self::OperationFailed(operation) => {
                 write!(formatter, "Docker operation failed: {operation}")
+            }
+            Self::OperationFailedDetail(operation, detail) => {
+                write!(formatter, "Docker operation failed: {operation}: {detail}")
             }
         }
     }
@@ -419,7 +423,12 @@ impl Runtime for DockerRuntime {
                 )
                 .try_for_each(|_| async { Ok(()) })
                 .await
-                .map_err(|_| RuntimeError::OperationFailed("pull server image"))?;
+                .map_err(|error| {
+                    RuntimeError::OperationFailedDetail(
+                        "pull server image",
+                        bounded_docker_error(&error.to_string()),
+                    )
+                })?;
         }
         let data_dir = server_data_dir(&self.server_root, spec.id)?;
         let network_name = network_name(spec.id);
@@ -534,6 +543,19 @@ impl Runtime for DockerRuntime {
 
     async fn send_input(&self, id: Uuid, input: &str) -> Result<(), RuntimeError> {
         self.send_console_input(id, input).await
+    }
+}
+
+fn bounded_docker_error(message: &str) -> String {
+    let detail = message
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(400)
+        .collect::<String>();
+    if detail.is_empty() {
+        "Docker Engine returned no error detail".to_owned()
+    } else {
+        detail
     }
 }
 
@@ -832,6 +854,17 @@ mod tests {
             validate_container_user("0:1000"),
             Err(RuntimeError::InvalidConfiguration(_))
         ));
+    }
+
+    #[test]
+    fn docker_pull_error_detail_is_visible_and_bounded() {
+        assert_eq!(bounded_docker_error("manifest unknown"), "manifest unknown");
+        assert_eq!(bounded_docker_error("line\nfeed"), "linefeed");
+        assert_eq!(bounded_docker_error("x".repeat(500).as_str()).len(), 400);
+        assert_eq!(
+            bounded_docker_error("\n\t"),
+            "Docker Engine returned no error detail"
+        );
     }
 
     #[test]
