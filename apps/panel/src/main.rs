@@ -169,6 +169,8 @@ struct AuthenticatedUser {
     id: String,
     username: String,
     role: String,
+    #[serde(skip)]
+    api_scopes: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -181,6 +183,26 @@ struct CreateUserRequest {
     username: String,
     password: String,
     role: String,
+}
+
+#[derive(Deserialize)]
+struct CreateApiTokenRequest {
+    name: String,
+    scopes: Vec<String>,
+    expires_in_days: Option<u16>,
+}
+#[derive(Serialize)]
+struct ApiTokenSummary {
+    id: String,
+    name: String,
+    scopes: Vec<String>,
+    expires_at: Option<String>,
+    created_at: String,
+}
+#[derive(Serialize)]
+struct CreatedApiToken {
+    token: ApiTokenSummary,
+    secret: String,
 }
 
 #[derive(Deserialize)]
@@ -624,6 +646,14 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/me", get(current_user))
+        .route(
+            "/api/v1/auth/tokens",
+            get(list_api_tokens).post(create_api_token),
+        )
+        .route(
+            "/api/v1/auth/tokens/:token_id",
+            axum::routing::delete(revoke_api_token),
+        )
         .route("/api/v1/users", get(list_users).post(create_user))
         .route(
             "/api/v1/users/:user_id/password",
@@ -945,6 +975,7 @@ async fn login(
             id: row.0,
             username: row.1,
             role: row.4,
+            api_scopes: None,
         }),
     ))
 }
@@ -954,6 +985,145 @@ async fn current_user(
     headers: HeaderMap,
 ) -> Result<Json<AuthenticatedUser>, ApiError> {
     Ok(Json(authenticated_user(&state.pool, &headers).await?))
+}
+
+async fn list_api_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ApiTokenSummary>>, ApiError> {
+    let actor = authenticated_user(&state.pool, &headers).await?;
+    let rows = sqlx::query_as::<_, (String, String, String, Option<String>, String)>("SELECT id, name, scopes_json, expires_at, created_at FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC")
+        .bind(&actor.id).fetch_all(&state.pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not list API tokens"))?;
+    Ok(Json(
+        rows.into_iter()
+            .filter_map(|(id, name, scopes_json, expires_at, created_at)| {
+                Some(ApiTokenSummary {
+                    id,
+                    name,
+                    scopes: serde_json::from_str(&scopes_json).ok()?,
+                    expires_at,
+                    created_at,
+                })
+            })
+            .collect(),
+    ))
+}
+
+async fn create_api_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateApiTokenRequest>,
+) -> Result<(StatusCode, Json<CreatedApiToken>), ApiError> {
+    let actor = authenticated_user(&state.pool, &headers).await?;
+    let name = request.name.trim();
+    if name.is_empty() || name.len() > 64 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "token name must be 1-64 characters",
+        ));
+    }
+    let allowed: &[&str] = match actor.role.as_str() {
+        "admin" => &["read", "write", "admin"],
+        "operator" => &["read", "write"],
+        _ => &["read"],
+    };
+    if request.scopes.is_empty()
+        || request
+            .scopes
+            .iter()
+            .any(|scope| !allowed.contains(&scope.as_str()))
+        || request.scopes.iter().any(|scope| scope == "admin") && request.scopes.len() != 1
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "scopes must fit your account role: read, write, or admin",
+        ));
+    }
+    if request
+        .expires_in_days
+        .is_some_and(|days| !(1..=365).contains(&days))
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "token expiration must be 1-365 days",
+        ));
+    }
+    let id = Uuid::new_v4().to_string();
+    let secret = new_node_token();
+    let scopes_json = serde_json::to_string(&request.scopes).map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not encode token scopes",
+        )
+    })?;
+    let expires_at = request.expires_in_days.map(|days| days.to_string());
+    sqlx::query("INSERT INTO api_tokens (id, user_id, name, token_hash, scopes_json, expires_at) VALUES (?, ?, ?, ?, ?, CASE WHEN ? IS NULL THEN NULL ELSE strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || ? || ' days') END)")
+        .bind(&id).bind(&actor.id).bind(name).bind(token_hash(&secret).to_vec()).bind(&scopes_json).bind(&expires_at).bind(&expires_at)
+        .execute(&state.pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not create API token"))?;
+    let row = sqlx::query_as::<_, (Option<String>, String)>(
+        "SELECT expires_at, created_at FROM api_tokens WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not read API token",
+        )
+    })?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "api_token.create",
+        "api_token",
+        Some(&id),
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreatedApiToken {
+            token: ApiTokenSummary {
+                id,
+                name: name.to_owned(),
+                scopes: request.scopes,
+                expires_at: row.0,
+                created_at: row.1,
+            },
+            secret,
+        }),
+    ))
+}
+
+async fn revoke_api_token(
+    State(state): State<AppState>,
+    Path(token_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticated_user(&state.pool, &headers).await?;
+    let result = sqlx::query("DELETE FROM api_tokens WHERE id = ? AND user_id = ?")
+        .bind(&token_id)
+        .bind(&actor.id)
+        .execute(&state.pool)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not revoke API token",
+            )
+        })?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError(StatusCode::NOT_FOUND, "API token not found"));
+    }
+    audit_request(
+        &state.pool,
+        &headers,
+        "api_token.revoke",
+        "api_token",
+        Some(&token_id),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_users(
@@ -1369,15 +1539,29 @@ async fn authenticated_user(
     pool: &SqlitePool,
     headers: &HeaderMap,
 ) -> Result<AuthenticatedUser, ApiError> {
-    let token = session_cookie(headers).ok_or(ApiError(
+    if let Some(token) = session_cookie(headers) {
+        return sqlx::query_as::<_, (String, String, String)>("SELECT users.id, users.username, users.role FROM user_sessions JOIN users ON users.id = user_sessions.user_id WHERE user_sessions.token_hash = ? AND user_sessions.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AND users.disabled_at IS NULL")
+            .bind(token_hash(token).to_vec()).fetch_optional(pool).await
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not verify session"))?
+            .map(|(id, username, role)| AuthenticatedUser { id, username, role, api_scopes: None })
+            .ok_or(ApiError(StatusCode::UNAUTHORIZED, "session is invalid or expired"));
+    }
+    let token = bearer_token(headers).ok_or(ApiError(
         StatusCode::UNAUTHORIZED,
         "authentication required",
     ))?;
-    sqlx::query_as::<_, (String, String, String)>("SELECT users.id, users.username, users.role FROM user_sessions JOIN users ON users.id = user_sessions.user_id WHERE user_sessions.token_hash = ? AND user_sessions.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AND users.disabled_at IS NULL")
+    let row = sqlx::query_as::<_, (String, String, String, String)>("SELECT users.id, users.username, users.role, api_tokens.scopes_json FROM api_tokens JOIN users ON users.id = api_tokens.user_id WHERE api_tokens.token_hash = ? AND (api_tokens.expires_at IS NULL OR api_tokens.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) AND users.disabled_at IS NULL")
         .bind(token_hash(token).to_vec()).fetch_optional(pool).await
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not verify session"))?
-        .map(|(id, username, role)| AuthenticatedUser { id, username, role })
-        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "session is invalid or expired"))
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not verify API token"))?
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "API token is invalid or expired"))?;
+    let scopes = serde_json::from_str(&row.3)
+        .map_err(|_| ApiError(StatusCode::UNAUTHORIZED, "API token scopes are invalid"))?;
+    Ok(AuthenticatedUser {
+        id: row.0,
+        username: row.1,
+        role: row.2,
+        api_scopes: Some(scopes),
+    })
 }
 
 fn session_cookie(headers: &HeaderMap) -> Option<&str> {
@@ -4136,6 +4320,11 @@ async fn authorize_operator(
     if session_cookie(headers).is_some() {
         return authenticated_user(pool, headers).await;
     }
+    if bearer_token(headers).is_some() {
+        if let Ok(user) = authenticated_user(pool, headers).await {
+            return Ok(user);
+        }
+    }
     let has_valid_bootstrap =
         bootstrap_token
             .zip(bearer_token(headers))
@@ -4157,6 +4346,7 @@ async fn authorize_operator(
                 id: "bootstrap".to_owned(),
                 username: "bootstrap".to_owned(),
                 role: "admin".to_owned(),
+                api_scopes: None,
             });
         }
     }
@@ -4178,6 +4368,16 @@ async fn authorize_admin(
     bootstrap_token: Option<&str>,
 ) -> Result<AuthenticatedUser, ApiError> {
     let user = authorize_operator(pool, headers, bootstrap_token).await?;
+    if user
+        .api_scopes
+        .as_ref()
+        .is_some_and(|scopes| !scopes.iter().any(|scope| scope == "admin"))
+    {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "API token requires admin scope",
+        ));
+    }
     if user.role != "admin" {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
@@ -4193,6 +4393,16 @@ async fn authorize_writer(
     bootstrap_token: Option<&str>,
 ) -> Result<AuthenticatedUser, ApiError> {
     let user = authorize_operator(pool, headers, bootstrap_token).await?;
+    if user.api_scopes.as_ref().is_some_and(|scopes| {
+        !scopes
+            .iter()
+            .any(|scope| scope == "write" || scope == "admin")
+    }) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "API token requires write scope",
+        ));
+    }
     if user.role == "readonly" {
         return Err(ApiError(StatusCode::FORBIDDEN, "operator role required"));
     }
@@ -4207,6 +4417,16 @@ async fn authorize_server_access(
     permission: &str,
 ) -> Result<AuthenticatedUser, ApiError> {
     let actor = authorize_operator(pool, headers, bootstrap_token).await?;
+    if actor.api_scopes.as_ref().is_some_and(|scopes| {
+        !(scopes.iter().any(|scope| scope == "admin")
+            || (permission == "view" && scopes.iter().any(|scope| scope == "read"))
+            || (permission != "view" && scopes.iter().any(|scope| scope == "write")))
+    }) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "API token scope does not allow this server action",
+        ));
+    }
     if actor.role == "admin" {
         return Ok(actor);
     }
@@ -4231,6 +4451,16 @@ async fn authorize_server_owner(
     server_id: &str,
 ) -> Result<AuthenticatedUser, ApiError> {
     let actor = authorize_operator(pool, headers, bootstrap_token).await?;
+    if actor.api_scopes.as_ref().is_some_and(|scopes| {
+        !scopes
+            .iter()
+            .any(|scope| scope == "write" || scope == "admin")
+    }) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "API token requires write scope",
+        ));
+    }
     if actor.role == "admin" {
         return Ok(actor);
     }

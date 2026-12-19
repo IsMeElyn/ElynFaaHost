@@ -34,6 +34,7 @@
   type AuditEvent = { id: string; actor_username: string | null; action: string; resource_type: string; resource_id: string | null; created_at: string };
   type BackupSchedule = { interval_hours: number; retention_count: number; next_run_at: string; last_run_at: string | null; last_status: 'idle' | 'queued' | 'succeeded' | 'failed' };
   type ServerDatabase = { id: string; database_name: string; database_user: string; host: string; port: number; created_at: string };
+  type ApiToken = { id: string; name: string; scopes: string[]; expires_at: string | null; created_at: string };
   type Page = 'overview' | 'servers' | 'nodes' | 'users' | 'audit';
   const navItems: Array<{ id: Page; label: string; icon: string }> = [
     { id: 'overview', label: 'Overview', icon: '◫' },
@@ -65,6 +66,9 @@
   let backupRetentionCount = 10;
   let serverDatabases: ServerDatabase[] = [];
   let newDatabasePassword = '';
+  let apiTokens: ApiToken[] = [];
+  let apiTokenSecret = '';
+  let apiTokenForm = { name: '', scopes: ['read'], expires_in_days: 90 };
   let activePage: Page = 'overview';
   let adminError = '';
   let adminNotice = '';
@@ -179,6 +183,7 @@
       servers = serverRows;
       serverTemplates = templateRows;
       users = authRole === 'admin' ? await adminFetch<UserSummary[]>('/api/v1/users') : [];
+      apiTokens = await adminFetch<ApiToken[]>('/api/v1/auth/tokens');
       auditEvents = authRole === 'admin' ? await adminFetch<AuditEvent[]>('/api/v1/audit?limit=100') : [];
       if (!serverForm.node_id && nodes.length) serverForm.node_id = nodes[0].node_id;
       if (selectedServerId && servers.some((server) => server.id === selectedServerId)) {
@@ -611,6 +616,26 @@
     } catch (error) { adminError = error instanceof Error ? error.message : 'Could not create user.'; }
   }
 
+  async function createApiToken(event: SubmitEvent) {
+    event.preventDefault();
+    try {
+      const result = await adminFetch<{ token: ApiToken; secret: string }>('/api/v1/auth/tokens', { method: 'POST', body: JSON.stringify(apiTokenForm) });
+      apiTokens = [result.token, ...apiTokens];
+      apiTokenSecret = result.secret;
+      apiTokenForm = { name: '', scopes: ['read'], expires_in_days: 90 };
+      adminNotice = 'API token dibuat. Salin sekarang; secret hanya ditampilkan sekali.';
+    } catch (error) { adminError = error instanceof Error ? error.message : 'Tidak dapat membuat API token.'; }
+  }
+
+  async function revokeApiToken(token: ApiToken) {
+    if (!window.confirm(`Revoke token ${token.name}?`)) return;
+    try {
+      await adminFetch(`/api/v1/auth/tokens/${token.id}`, { method: 'DELETE' });
+      apiTokens = apiTokens.filter((item) => item.id !== token.id);
+      adminNotice = `Token ${token.name} dicabut.`;
+    } catch (error) { adminError = error instanceof Error ? error.message : 'Tidak dapat mencabut API token.'; }
+  }
+
   async function changePanelUserRole(userId: string, role: string) {
     try {
       await adminFetch(`/api/v1/users/${userId}/role`, { method: 'POST', body: JSON.stringify({ role }) });
@@ -791,6 +816,12 @@
           <form class="panel user-create-form" on:submit={createPanelUser}><label>Username<input bind:value={newUser.username} required minlength="3" maxlength="64" autocomplete="off" /></label><label>Temporary password<input type="password" bind:value={newUser.password} required minlength="12" autocomplete="new-password" /></label><label>Role<select bind:value={newUser.role}><option value="operator">Operator</option><option value="readonly">Read only</option><option value="admin">Administrator</option></select></label><button class="primary-button">Create user</button></form>
           <section class="panel user-list">{#each users as user}<div class="user-row"><span><strong>{user.username}</strong><small>{user.disabled ? 'Disabled' : `Created ${user.created_at}`}</small></span><select aria-label={`Role for ${user.username}`} value={user.role} disabled={user.disabled} on:change={(event) => changePanelUserRole(user.id, event.currentTarget.value)}><option value="admin">Administrator</option><option value="operator">Operator</option><option value="readonly">Read only</option></select><button class="quiet-button bordered" disabled={user.disabled} on:click={() => resetPanelUserPassword(user)}>Reset password</button><button class="danger-button" disabled={user.disabled || user.username === authUsernameDisplay} on:click={() => disablePanelUser(user)}>{user.disabled ? 'Disabled' : 'Disable'}</button></div>{/each}</section>
         {/if}
+        <article class="panel">
+          <div class="panel-heading"><div><h3>API tokens</h3><p>Scopes are capped by your account role. Tokens are stored as hashes and shown once.</p></div></div>
+          <form class="user-create-form" on:submit={createApiToken}><label>Token name<input bind:value={apiTokenForm.name} required maxlength="64" /></label><label>Scope<select bind:value={apiTokenForm.scopes[0]}><option value="read">Read</option>{#if authRole === 'admin' || authRole === 'operator'}<option value="write">Write</option>{/if}{#if authRole === 'admin'}<option value="admin">Admin</option>{/if}</select></label><label>Expires in days<input type="number" min="1" max="365" bind:value={apiTokenForm.expires_in_days} /></label><button class="primary-button">Create token</button></form>
+          {#if apiTokenSecret}<div class="notice">Copy this token now: <code>{apiTokenSecret}</code></div>{/if}
+          <div class="user-list">{#each apiTokens as token}<div class="user-row"><span><strong>{token.name}</strong><small>{token.scopes.join(', ')} · {token.expires_at ? `expires ${token.expires_at}` : 'never expires'}</small></span><button class="danger-button" on:click={() => revokeApiToken(token)}>Revoke</button></div>{/each}</div>
+        </article>
       {:else}
         <div class="page-heading"><div><div class="eyebrow">SECURITY</div><h1>Audit Logs</h1><p class="subheading">Recent account, node, server, console, and file operations.</p></div></div>
         {#if authRole !== 'admin'}<article class="panel empty-state"><strong>Administrator role required</strong></article>{:else}
