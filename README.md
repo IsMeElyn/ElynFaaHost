@@ -14,7 +14,7 @@ The panel reads `ELYNS_HOST`, `ELYNS_PORT`, `ELYNS_DATABASE_URL`, and optional `
 
 ## Installer
 
-For local evaluation, follow [docs/INSTALLATION.md](docs/INSTALLATION.md). The repository installer currently supports read-only diagnostics and dry-run previews; it does not install packages or modify system services. `bash scripts/smoke-test.sh` exercises panel startup and core authentication flows with temporary state.
+For an automated single-host install, see [docs/INSTALLATION.md](docs/INSTALLATION.md). It supports Ubuntu/Pop!_OS 22.04/24.04 and Debian 12, installs panel + dashboard + local Docker node services, and defaults to loopback-only access. `bash scripts/install.sh --dry-run` previews host changes; `bash scripts/smoke-test.sh` exercises panel startup and core authentication flows with temporary state.
 
 ## License
 

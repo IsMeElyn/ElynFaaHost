@@ -21,7 +21,13 @@ def request(base, path, method="GET", body=None, headers=None):
     try:
         with urllib.request.urlopen(req, timeout=5) as response:
             raw = response.read()
-            return response.status, json.loads(raw) if raw else None, response.headers
+            if not raw:
+                body_value = None
+            elif "application/json" in response.headers.get("Content-Type", ""):
+                body_value = json.loads(raw)
+            else:
+                body_value = raw
+            return response.status, body_value, response.headers
     except urllib.error.HTTPError as error:
         raw = error.read()
         return error.code, json.loads(raw) if raw else None, error.headers
@@ -47,8 +53,16 @@ def main():
             "RUST_LOG": "warn",
         })
         log = open(os.path.join(temp, "panel.log"), "w", encoding="utf8")
+        panel_command = os.environ.get("ELYNS_SMOKE_BINARY")
+        if panel_command:
+            panel_command = os.path.abspath(panel_command)
+            if not os.path.isfile(panel_command):
+                raise RuntimeError(f"smoke binary not found: {panel_command}")
+            command = [panel_command]
+        else:
+            command = ["cargo", "run", "-q", "-p", "elynfaahost-panel"]
         process = subprocess.Popen(
-            ["cargo", "run", "-q", "-p", "elynfaahost-panel"],
+            command,
             env=env,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -69,6 +83,8 @@ def main():
             else:
                 raise RuntimeError("panel did not become ready within 180 seconds")
             require(health == {"status": "ok", "database": "ok"}, "panel starts and SQLite migrations initialize")
+            status, page, _ = request(base, "/")
+            require(status == 200 and b"ElynFaaHost" in page, "panel serves the built dashboard without Vite")
 
             status, _, _ = request(base, "/api/v1/auth/setup", "POST", {"username": "smoke-admin", "password": "Smoke-test-password-123!"}, {"authorization": f"Bearer {env['ELYNS_BOOTSTRAP_TOKEN']}"})
             require(status == 201, "first administrator setup succeeds")

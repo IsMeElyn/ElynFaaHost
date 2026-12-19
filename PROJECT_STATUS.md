@@ -9,11 +9,14 @@
 - Installer dry-run passed on Pop!_OS 24.04 LTS; it is diagnostics-only and made no host changes.
 - `cargo test --workspace -j 2`: 21 tests passed (11 node library, 4 daemon, 6 panel).
 - Panel smoke test passed: startup/migrations, initial admin setup, login, session auth, token create/use/scope denial/revoke.
+- Panel serves the built dashboard from the same port; a systemd-based single-host installer now builds/deploys panel, frontend, and local node services and performs automatic local node enrollment.
 - Previous checks passed: Cargo Clippy, Svelte check, and production frontend build.
+- `cargo build --release --workspace` passed; release panel binary passed the same isolated smoke flow, including dashboard serving.
 
 ## Current limitations
 
-- No production installer, systemd units, system account setup, or automated upgrade/rollback command.
+- The system installer has not yet been exercised on a clean supported VM; only syntax and dry-run have been validated.
+- No automated upgrade/rollback command.
 - Docker Engine is unavailable in the current environment, so real container lifecycle and node enrollment remain unverified here.
 - MySQL/MariaDB provisioning is optional and was not exercised against a live database service.
 - Deployment guidance still requires a human-reviewed security and operational pass before exposing the panel.

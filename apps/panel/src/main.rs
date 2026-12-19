@@ -29,6 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
+use tower_http::services::{ServeDir, ServeFile};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
@@ -639,6 +640,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn build_router(state: AppState) -> Router {
+    let frontend_root =
+        env::var("ELYNS_FRONTEND_ROOT").unwrap_or_else(|_| "frontend/dist".to_owned());
+    let frontend_index = std::path::Path::new(&frontend_root).join("index.html");
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/auth/setup", post(setup_admin))
@@ -789,6 +793,9 @@ fn build_router(state: AppState) -> Router {
             post(rotate_node_credential).delete(revoke_node_credential),
         )
         .with_state(state)
+        .fallback_service(
+            ServeDir::new(frontend_root).not_found_service(ServeFile::new(frontend_index)),
+        )
 }
 
 async fn setup_admin(

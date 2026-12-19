@@ -1,8 +1,37 @@
 # Installation and first run
 
-## Supported setup for evaluation
+## Automated single-host installation
 
-The repository currently supports a local source checkout for development and evaluation. It does not yet install system packages, create a system user, write systemd units, configure a firewall, or install Docker. The read-only host diagnostic is `bash scripts/install.sh --dry-run`; it checks the current machine and changes nothing.
+The installer supports Ubuntu 22.04/24.04, Pop!_OS 22.04/24.04, and Debian 12 on x86_64/aarch64 with systemd. It installs build dependencies, Rust stable, Node.js/npm, Docker Engine (`docker.io`), builds the panel/dashboard/node daemon from this repository, creates separate restricted service users, installs systemd services, provisions a local node, and prints a one-time bootstrap token. It binds the panel to loopback by default.
+
+From a cloned checkout, inspect the plan first, then install as root:
+
+```sh
+bash scripts/install.sh --dry-run
+sudo bash scripts/install.sh
+```
+
+The default source ref is `feature/docker-runtime`; override with `--ref`. The installer refuses to overwrite an existing `/opt/elynfaahost` checkout. It asks for confirmation before installing packages or enabling services. To use the GitHub source directly, download and inspect the script before running it:
+
+```sh
+curl -fsSLo /tmp/elynfaahost-install.sh https://raw.githubusercontent.com/IsMeElyn/ElynFaaHost/feature/docker-runtime/scripts/install.sh
+less /tmp/elynfaahost-install.sh
+sudo bash /tmp/elynfaahost-install.sh
+```
+
+For a one-command install from the published repository script (runs as root and skips the prompt):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/IsMeElyn/ElynFaaHost/feature/docker-runtime/scripts/install.sh | sudo bash -s -- --yes
+```
+
+After installation, open `http://127.0.0.1:8080/` on the server and create the first administrator with the printed bootstrap token. The node daemon is enrolled and starts automatically. Check services with `systemctl status elynfaahost-panel elynfaahost-node` and logs with `journalctl -u elynfaahost-panel -f`. This automated install has not yet been exercised on a clean supported VM; run `--dry-run` first and review all host changes.
+
+The installer does not configure a public reverse proxy, TLS, firewall, or optional MySQL/MariaDB provisioning. Do not expose the loopback panel directly to the Internet. Use a reviewed HTTPS reverse proxy and firewall policy for remote access.
+
+## Local source evaluation
+
+For manual development from a checkout, use the commands below. `bash scripts/install.sh --dry-run` is read-only and reports supported host/dependency information.
 
 ### Prerequisites
 

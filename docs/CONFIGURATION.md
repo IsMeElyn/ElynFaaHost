@@ -6,6 +6,7 @@ The panel reads these environment variables at startup:
 | --- | --- | --- |
 | `ELYNS_HOST` | `127.0.0.1` | HTTP bind host |
 | `ELYNS_PORT` | `8080` | HTTP port |
+| `ELYNS_FRONTEND_ROOT` | `frontend/dist` | Built dashboard directory served by the panel |
 | `ELYNS_DATABASE_URL` | `sqlite://data/elynfaahost.db?mode=rwc` | SQLx SQLite URL; local parent directories are created |
 | `ELYNS_BOOTSTRAP_TOKEN` | unset | Required for initial admin setup and node provisioning; must be at least 32 characters |
 | `ELYNS_SERVER_DATABASE_URL` | unset | Optional MySQL/MariaDB pool for per-server database provisioning; details in [DATABASE.md](DATABASE.md) |
