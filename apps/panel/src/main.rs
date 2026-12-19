@@ -83,6 +83,17 @@ struct FileTransferRequest {
     destination: String,
 }
 #[derive(Deserialize)]
+struct BackupScheduleRequest {
+    interval_hours: u16,
+}
+#[derive(Serialize)]
+struct BackupScheduleResponse {
+    interval_hours: u16,
+    next_run_at: String,
+    last_run_at: Option<String>,
+    last_status: String,
+}
+#[derive(Deserialize)]
 struct ServerMetricsRequest {
     cpu_percent: f32,
     memory_bytes: u64,
@@ -493,6 +504,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         console_tickets: Arc::new(Mutex::new(HashMap::new())),
         login_failures: Arc::new(Mutex::new(HashMap::new())),
     };
+    let scheduler_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            if let Err(error) = run_due_backup_schedule(&scheduler_state).await {
+                tracing::warn!(%error, "backup scheduler iteration failed");
+            }
+        }
+    });
     if state.bootstrap_token.is_none() {
         tracing::warn!(
             "node provisioning is disabled: ELYNS_BOOTSTRAP_TOKEN is unset or too short"
@@ -529,6 +551,12 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v1/nodes", get(list_nodes).post(register_node))
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/:server_id", get(get_server))
+        .route(
+            "/api/v1/servers/:server_id/backups/schedule",
+            get(get_backup_schedule)
+                .post(set_backup_schedule)
+                .delete(delete_backup_schedule),
+        )
         .route(
             "/api/v1/servers/:server_id/config",
             post(update_server_config),
@@ -2152,6 +2180,161 @@ async fn get_server(
     }))
 }
 
+async fn get_backup_schedule(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Option<BackupScheduleResponse>>, ApiError> {
+    authorize_server_access(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &server_id,
+        "view",
+    )
+    .await?;
+    let server_uuid = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    let row = sqlx::query_as::<_, (i64, String, Option<String>, String)>(
+        "SELECT interval_hours, next_run_at, last_run_at, last_status FROM backup_schedules WHERE server_id = ?",
+    )
+    .bind(server_uuid.to_string())
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read backup schedule"))?;
+    Ok(Json(row.map(
+        |(interval_hours, next_run_at, last_run_at, last_status)| BackupScheduleResponse {
+            interval_hours: interval_hours as u16,
+            next_run_at,
+            last_run_at,
+            last_status,
+        },
+    )))
+}
+
+async fn set_backup_schedule(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<BackupScheduleRequest>,
+) -> Result<Json<BackupScheduleResponse>, ApiError> {
+    authorize_server_access(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &server_id,
+        "files_write",
+    )
+    .await?;
+    if !(1..=720).contains(&request.interval_hours) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "backup interval must be between 1 and 720 hours",
+        ));
+    }
+    let server_uuid = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    let schedule_id = Uuid::new_v4().to_string();
+    let row = sqlx::query_as::<_, (String, Option<String>, String)>(
+        "INSERT INTO backup_schedules (id, server_id, interval_hours, next_run_at) VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || ? || ' hours')) ON CONFLICT(server_id) DO UPDATE SET interval_hours = excluded.interval_hours, next_run_at = excluded.next_run_at, last_status = CASE WHEN backup_schedules.last_status = 'queued' THEN 'queued' ELSE 'idle' END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') RETURNING next_run_at, last_run_at, last_status",
+    )
+    .bind(schedule_id)
+    .bind(server_uuid.to_string())
+    .bind(i64::from(request.interval_hours))
+    .bind(i64::from(request.interval_hours))
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not save backup schedule"))?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "backup.schedule_set",
+        "server",
+        Some(&server_id),
+    )
+    .await?;
+    Ok(Json(BackupScheduleResponse {
+        interval_hours: request.interval_hours,
+        next_run_at: row.0,
+        last_run_at: row.1,
+        last_status: row.2,
+    }))
+}
+
+async fn delete_backup_schedule(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    authorize_server_access(
+        &state.pool,
+        &headers,
+        state.bootstrap_token.as_deref(),
+        &server_id,
+        "files_write",
+    )
+    .await?;
+    let server_uuid = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    sqlx::query("DELETE FROM backup_schedules WHERE server_id = ?")
+        .bind(server_uuid.to_string())
+        .execute(&state.pool)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not delete backup schedule",
+            )
+        })?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "backup.schedule_deleted",
+        "server",
+        Some(&server_id),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn run_due_backup_schedule(state: &AppState) -> Result<(), sqlx::Error> {
+    loop {
+        let mut transaction = state.pool.begin().await?;
+        let schedule = sqlx::query_as::<_, (String, String)>(
+            "UPDATE backup_schedules SET next_run_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || interval_hours || ' hours'), last_run_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), last_status = 'queued', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = (SELECT schedules.id FROM backup_schedules schedules JOIN servers ON servers.id = schedules.server_id JOIN nodes ON nodes.id = servers.node_id WHERE schedules.next_run_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AND schedules.last_status != 'queued' AND servers.status = 'offline' AND nodes.status = 'online' AND nodes.revoked_at IS NULL ORDER BY schedules.next_run_at LIMIT 1) RETURNING id, server_id",
+        )
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some((schedule_id, server_id)) = schedule else {
+            transaction.commit().await?;
+            return Ok(());
+        };
+        let node_id = sqlx::query_scalar::<_, String>("SELECT node_id FROM servers WHERE id = ?")
+            .bind(&server_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let command_id = Uuid::new_v4();
+        let backup_id = Uuid::new_v4();
+        let payload = serde_json::json!({
+            "path": "",
+            "destination": format!("backup:{backup_id}")
+        });
+        sqlx::query("INSERT INTO node_commands (id, node_id, server_id, action, payload) VALUES (?, ?, ?, 'file_archive', ?)")
+            .bind(command_id.to_string())
+            .bind(node_id)
+            .bind(&server_id)
+            .bind(payload.to_string())
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("UPDATE backup_schedules SET last_command_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?")
+            .bind(command_id.to_string())
+            .bind(schedule_id)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+    }
+}
+
 async fn get_server_metrics(
     State(state): State<AppState>,
     Path(server_id): Path<String>,
@@ -2911,6 +3094,12 @@ async fn report_node_command_result(
     if result.rows_affected() != 1 {
         return Err(ApiError(StatusCode::CONFLICT, "command is not pending"));
     }
+    sqlx::query("UPDATE backup_schedules SET last_status = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE last_command_id = ?")
+        .bind(status)
+        .bind(command_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not update backup schedule state"))?;
     let server_status = if !request.succeeded {
         "error"
     } else {

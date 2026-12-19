@@ -5,3 +5,7 @@ The server Files view supports persistent, manual server data snapshots. Create 
 The daemon uses streaming TAR creation and restore with limits of 100 GiB and 100,000 entries. The default backup root is `/var/lib/elynfaahost/backups`; set `ELYNS_BACKUP_ROOT` to a mounted backup volume to choose another location. This allows storage on a separate disk or mounted off-node storage. The default remains on the same node and disk as server data, so it does not protect against node loss. Configure an off-node mount and keep independent copies for disaster recovery.
 
 Backups cover regular files and directories under the server data directory. Symlinks and special files are rejected. Docker image/configuration, panel SQLite state, and data outside the server directory are not included. Restore writes files from the selected snapshot into the server root and can replace regular files with matching names; it rejects symlink and directory collisions. Keep a separate current-data copy before restoring if the data matters.
+
+## Scheduled backups
+
+Each server can have one recurring schedule, with an interval from 1 to 720 hours. The panel stores schedules in SQLite and checks for due work every 30 seconds. A due backup waits until the node is online and the server is offline; a queued run is not duplicated while its node command is pending. Completion or failure is shown in the server view. Deleting a schedule does not delete existing snapshots.
