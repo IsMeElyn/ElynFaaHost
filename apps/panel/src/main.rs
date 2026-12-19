@@ -144,6 +144,11 @@ struct AuthenticatedUser {
     role: String,
 }
 
+#[derive(Serialize)]
+struct AuthStatus {
+    setup_required: bool,
+}
+
 #[derive(Deserialize)]
 struct HeartbeatRequest {
     protocol_version: u16,
@@ -455,6 +460,7 @@ fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/auth/setup", post(setup_admin))
+        .route("/api/v1/auth/status", get(auth_status))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/me", get(current_user))
@@ -605,6 +611,21 @@ async fn setup_admin(
         )
     })?;
     Ok(StatusCode::CREATED)
+}
+
+async fn auth_status(State(state): State<AppState>) -> Result<Json<AuthStatus>, ApiError> {
+    let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not check account setup",
+            )
+        })?;
+    Ok(Json(AuthStatus {
+        setup_required: count == 0,
+    }))
 }
 
 async fn login(
@@ -782,7 +803,7 @@ async fn create_console_ticket(
     Path(server_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<ConsoleTicket>, ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let server_id = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let exists = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM servers WHERE id = ?")
@@ -839,7 +860,7 @@ async fn send_console_input(
     headers: HeaderMap,
     Json(request): Json<ConsoleInputRequest>,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let server_uuid = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let command = request.command.trim();
@@ -1089,7 +1110,7 @@ async fn queue_file_payload(
     payload: serde_json::Value,
     action: NodeCommandAction,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let server_uuid = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let request: FileTransferRequest = serde_json::from_value(payload.clone())
@@ -1124,7 +1145,7 @@ async fn queue_file_operation(
     content_base64: Option<String>,
     action: NodeCommandAction,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let server_uuid = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     if request.path.len() > 512
@@ -1341,7 +1362,7 @@ async fn register_node(
     headers: HeaderMap,
     Json(request): Json<CreateNodeRequest>,
 ) -> Result<(StatusCode, Json<NodeCredentialResponse>), ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let name = request.name.trim();
     if name.is_empty() || name.len() > 128 {
         return Err(ApiError(
@@ -1377,7 +1398,7 @@ async fn list_nodes(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<NodeSummary>>, ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<String>)>(
         "SELECT id, name, status, created_at, last_seen_at, metrics_json FROM nodes ORDER BY created_at",
     )
@@ -1423,7 +1444,7 @@ async fn list_servers(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ServerSummary>>, ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let rows = sqlx::query_as::<_, ServerSummaryRow>(&format!(
         "SELECT {SERVER_SUMMARY_COLUMNS} FROM servers ORDER BY created_at DESC"
     ))
@@ -1441,7 +1462,7 @@ async fn get_server(
     Path(server_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<ServerDetail>, ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let server_id = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let row = sqlx::query_as::<_, (String, String, String, String, String, i64, i64, i64, Option<String>, Option<String>, String, String, Option<String>, Option<String>, String, String)>(
@@ -1505,7 +1526,7 @@ async fn get_server_metrics(
     headers: HeaderMap,
     Query(query): Query<MetricsRangeQuery>,
 ) -> Result<Json<Vec<ServerMetricPoint>>, ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let server_id = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let modifier = match query.range.as_deref().unwrap_or("1h") {
@@ -1553,7 +1574,7 @@ async fn get_node_metrics(
     headers: HeaderMap,
     Query(query): Query<MetricsRangeQuery>,
 ) -> Result<Json<Vec<NodeMetricPoint>>, ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let node_id =
         Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
     let modifier = metrics_range_modifier(query.range.as_deref())?;
@@ -1603,7 +1624,7 @@ async fn create_server(
     headers: HeaderMap,
     Json(request): Json<CreateServerRequest>,
 ) -> Result<(StatusCode, Json<CreatedServerResponse>), ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     validate_server_request(&request)?;
     let online = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM nodes WHERE id = ? AND status = 'online' AND revoked_at IS NULL AND credential_hash IS NOT NULL",
@@ -1689,7 +1710,7 @@ async fn power_server(
     headers: HeaderMap,
     Json(request): Json<ServerPowerRequest>,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let server_id = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let mut transaction = state.pool.begin().await.map_err(|_| {
@@ -1762,7 +1783,7 @@ async fn update_server_config(
     headers: HeaderMap,
     Json(request): Json<UpdateServerConfigRequest>,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let server_id = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let row =
@@ -2245,7 +2266,7 @@ async fn get_node_command_status(
     Path((node_id, command_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Json<CommandStatusResponse>, ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let node_id = Uuid::parse_str(&node_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "command not found"))?;
     let command_id = Uuid::parse_str(&command_id)
@@ -2310,7 +2331,7 @@ async fn rotate_node_credential(
     Path(node_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<NodeCredentialResponse>, ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let node_id =
         Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
     let node = sqlx::query_as::<_, (String, Option<Vec<u8>>, Option<String>)>(
@@ -2367,7 +2388,7 @@ async fn revoke_node_credential(
     Path(node_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    authorize_bootstrap(&headers, state.bootstrap_token.as_deref())?;
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let node_id =
         Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
     let result = sqlx::query(
@@ -2410,6 +2431,47 @@ fn authorize_bootstrap(
             "invalid bootstrap credentials",
         ))
     }
+}
+
+async fn authorize_operator(
+    pool: &SqlitePool,
+    headers: &HeaderMap,
+    bootstrap_token: Option<&str>,
+) -> Result<(), ApiError> {
+    if session_cookie(headers).is_some() {
+        authenticated_user(pool, headers).await?;
+        return Ok(());
+    }
+    let has_valid_bootstrap =
+        bootstrap_token
+            .zip(bearer_token(headers))
+            .is_some_and(|(expected, provided)| {
+                constant_time_eq(expected.as_bytes(), provided.as_bytes())
+            });
+    if has_valid_bootstrap {
+        let user_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
+            .fetch_one(pool)
+            .await
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not check account setup",
+                )
+            })?;
+        if user_count == 0 {
+            return Ok(());
+        }
+    }
+    if bootstrap_token.is_none() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "operator authentication is not configured",
+        ));
+    }
+    Err(ApiError(
+        StatusCode::UNAUTHORIZED,
+        "authentication required",
+    ))
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -2551,6 +2613,24 @@ mod tests {
         assert!(cookie.contains("HttpOnly; Secure; SameSite=Strict"));
         assert!(!cookie.contains("a-long-test-password-123"));
         let session = cookie.split(';').next().unwrap().to_owned();
+        let bootstrap_operator = app
+            .clone()
+            .oneshot(request("GET", "/api/v1/nodes", Some(bootstrap), None))
+            .await
+            .unwrap();
+        assert_eq!(bootstrap_operator.status(), StatusCode::UNAUTHORIZED);
+        let mut operator_request = request("GET", "/api/v1/nodes", None, None);
+        operator_request
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+        assert_eq!(
+            app.clone()
+                .oneshot(operator_request)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
         let mut me_request = request("GET", "/api/v1/auth/me", None, None);
         me_request
             .headers_mut()

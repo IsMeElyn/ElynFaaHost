@@ -49,18 +49,18 @@
 - Added bounded TAR archive creation/extraction in the node command pipeline and Files UI. Archives and extracted payloads are capped at 1 MiB/500 entries; extraction rejects traversal paths and link entries. Migration `0015` extends queued command actions.
 - Added panel console forwarding assertions for authenticated node stdout/stderr log ingestion; existing one-use ticket and WebSocket route remain connected to the dashboard console.
 - Phase 4 is complete. Workspace tests, Clippy, Svelte checks, and production build passed. Docker-backed live metrics and console behavior still require a configured Engine for runtime validation.
-- Phase 5 started: one-time bootstrap-protected administrator setup, Argon2id password hashing, and opaque 12-hour server-side sessions with HttpOnly/Secure/SameSite cookies. Auth API covers setup, login, current user, and logout; management routes/UI have not yet migrated to sessions.
+- Phase 5 progress: one-time bootstrap-protected administrator setup, Argon2id password hashing, and opaque 12-hour server-side sessions with HttpOnly/Secure/SameSite cookies. Dashboard supports initial setup, login, session restore, and logout. Management routes require sessions after setup; bootstrap access is accepted only before an admin account exists. Tests cover setup-once, login, session authorization, and logout.
 
 ## Known issues / blockers
 
 - Rustup is installed under `~/.cargo/bin`, which is not in this agent shell's `PATH`; commands work when that directory is prepended.
 - Installer currently performs diagnostics only; it does not install software or modify the host.
 - Recent event feed and richer per-server activity views are not implemented; monitoring graphs and bounded metric history are connected.
-- Management APIs and dashboard still use the bootstrap token; role checks, rate limiting, audit logs, and login UI remain outstanding.
+- Additional user administration and role-specific RBAC, login throttling, and audit logs remain outstanding.
 - Server deletion/reinstall and customer accounts/ownership are not implemented yet.
 - Docker Engine create/start/stop/restart/kill has not been exercised against a live Engine in this environment.
 - Docker Engine reconfiguration has not been exercised against a live Engine. If recreation fails after removing the old container, the persistent server directory remains, and the panel marks the server `error` for recovery.
 
 ## Next task
 
-Continue Phase 5 by migrating management APIs and the dashboard from bootstrap-token access to session authentication, then add role checks and user administration. Later backlog: server deletion/reinstall, customer accounts/ownership, and remaining Phase 6 features. Verify Docker-backed metrics and console against a configured Engine when available.
+Continue Phase 5 with user administration, role-specific authorization, login throttling, and audit logs. Later backlog: server deletion/reinstall, customer accounts/ownership, and remaining Phase 6 features. Verify Docker-backed metrics and console against a configured Engine when available.

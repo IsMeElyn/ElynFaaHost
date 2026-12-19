@@ -37,6 +37,10 @@
   let health: HealthResponse | null = null;
   let healthError = false;
   let bootstrapToken = '';
+  let authUsername = 'admin';
+  let authPassword = '';
+  let setupRequired = false;
+  let authUsernameDisplay = '';
   let connected = false;
   let nodes: NodeSummary[] = [];
   let servers: ServerSummary[] = [];
@@ -100,8 +104,8 @@
   async function adminFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     const response = await fetch(path, {
       ...init,
+      credentials: 'same-origin',
       headers: {
-        authorization: `Bearer ${bootstrapToken}`,
         ...(init.body ? { 'content-type': 'application/json' } : {}),
         ...init.headers
       }
@@ -114,18 +118,29 @@
   async function connectAdmin() {
     adminError = '';
     adminNotice = '';
-    if (bootstrapToken.trim().length < 32) {
-      adminError = 'Masukkan bootstrap token yang valid (minimal 32 karakter).';
-      connected = false;
-      return;
-    }
     try {
+      if (setupRequired) {
+        if (bootstrapToken.trim().length < 32) throw new Error('Masukkan bootstrap token panel (minimal 32 karakter) untuk setup awal.');
+        const setup = await fetch('/api/v1/auth/setup', {
+          method: 'POST', credentials: 'same-origin',
+          headers: { authorization: `Bearer ${bootstrapToken}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ username: authUsername, password: authPassword })
+        });
+        if (!setup.ok) { const body = await setup.json(); throw new Error(body.error ?? `Setup failed (${setup.status})`); }
+        setupRequired = false;
+        bootstrapToken = '';
+      }
+      const login = await adminFetch<{ username: string }>('/api/v1/auth/login', {
+        method: 'POST', body: JSON.stringify({ username: authUsername, password: authPassword })
+      });
+      authUsernameDisplay = login.username;
+      authPassword = '';
+      connected = true;
       if (!(await loadAdminData())) {
         connected = false;
         return;
       }
-      connected = true;
-      adminNotice = 'Terhubung ke panel. Token hanya disimpan di memori halaman ini.';
+      adminNotice = `Signed in as ${authUsernameDisplay}.`;
     } catch (error) {
       connected = false;
       adminError = error instanceof Error ? error.message : 'Tidak dapat terhubung ke panel.';
@@ -133,7 +148,7 @@
   }
 
   async function loadAdminData(): Promise<boolean> {
-    if (!bootstrapToken) return false;
+    if (!connected) return false;
     loading = true;
     try {
       const [nodeRows, serverRows] = await Promise.all([
@@ -461,6 +476,7 @@
   }
 
   function forgetAdminSession() {
+    if (connected) void fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'same-origin' });
     bootstrapToken = '';
     connected = false;
     nodes = [];
@@ -471,6 +487,8 @@
     consoleState = 'disconnected';
     selectedServerId = '';
     newNodeCredential = null;
+    authPassword = '';
+    authUsernameDisplay = '';
     adminNotice = '';
     adminError = '';
   }
@@ -482,6 +500,19 @@
         health = await response.json();
       })
       .catch(() => (healthError = true));
+    void (async () => {
+      try {
+        const status = await fetch('/api/v1/auth/status').then((response) => response.json());
+        setupRequired = status.setup_required;
+        const response = await fetch('/api/v1/auth/me', { credentials: 'same-origin' });
+        if (response.ok) {
+          const user = await response.json();
+          authUsernameDisplay = user.username;
+          connected = true;
+          await loadAdminData();
+        }
+      } catch { /* Keep the sign-in form available when the API is still starting. */ }
+    })();
     const refreshTimer = setInterval(() => {
       if (connected && !loading) void loadAdminData();
     }, 5000);
@@ -506,18 +537,20 @@
       {/each}
       <div class="nav-item muted-nav" title="Planned for later phases"><span class="nav-icon">·</span>Monitoring</div>
     </nav>
-    <div class="sidebar-footer"><span class="avatar">EF</span><span class="user"><strong>Administrator</strong><small>{connected ? 'Panel connected' : 'Local development'}</small></span><button class="more" on:click={forgetAdminSession} title="Forget admin token">···</button></div>
+    <div class="sidebar-footer"><span class="avatar">EF</span><span class="user"><strong>{authUsernameDisplay || 'Administrator'}</strong><small>{connected ? 'Panel connected' : 'Signed out'}</small></span><button class="more" on:click={forgetAdminSession} title="Sign out">···</button></div>
   </aside>
 
   <main>
     <header class="topbar"><div class="breadcrumbs">Workspace <span>/</span> {activePage[0].toUpperCase() + activePage.slice(1)}</div><div class="topbar-health"><i class:up={health?.status === 'ok'} class:down={healthError || health?.status === 'degraded'}></i>{#if healthError}API unavailable{:else if health}API {health.status} · DB {health.database}{:else}Connecting…{/if}</div></header>
     <div class="content">
       <div class="admin-connect panel">
-        <div><strong>Admin access</strong><p>Gunakan bootstrap token panel untuk mengelola node dan server. Token hanya berada di memori halaman.</p></div>
+        <div><strong>{setupRequired ? 'Initial administrator setup' : 'Panel sign in'}</strong><p>{setupRequired ? 'Buat akun admin pertama. Bootstrap token hanya diperlukan satu kali.' : 'Sign in with your panel account; the session is held in a secure HttpOnly cookie.'}</p></div>
         <form class="connect-form" on:submit|preventDefault={connectAdmin}>
-          <input type="password" autocomplete="off" bind:value={bootstrapToken} placeholder="Bootstrap token" aria-label="Bootstrap token" />
-          <button class="primary-button" type="submit">{connected ? 'Refresh' : 'Connect'}</button>
-          {#if connected}<button class="quiet-button" type="button" on:click={forgetAdminSession}>Disconnect</button>{/if}
+          {#if setupRequired}<input type="password" autocomplete="off" bind:value={bootstrapToken} placeholder="Bootstrap token" aria-label="Bootstrap token" />{/if}
+          <input autocomplete="username" bind:value={authUsername} placeholder="Username" aria-label="Username" />
+          <input type="password" autocomplete={setupRequired ? 'new-password' : 'current-password'} bind:value={authPassword} placeholder="Password (12+ characters)" aria-label="Password" />
+          <button class="primary-button" type="submit">{setupRequired ? 'Create admin and sign in' : 'Sign in'}</button>
+          {#if connected}<button class="quiet-button" type="button" on:click={forgetAdminSession}>Sign out</button>{/if}
         </form>
       </div>
       {#if adminError}<div class="notice error" role="alert">{adminError}</div>{/if}
