@@ -274,6 +274,7 @@ struct ServerMetrics {
 #[serde(rename_all = "snake_case")]
 enum NodeCommandAction {
     Create,
+    Delete,
     Reconfigure,
     SendInput,
     FileList,
@@ -298,6 +299,7 @@ impl NodeCommandAction {
     fn as_str(self) -> &'static str {
         match self {
             Self::Create => "create",
+            Self::Delete => "delete",
             Self::Reconfigure => "reconfigure",
             Self::SendInput => "send_input",
             Self::FileList => "file_list",
@@ -514,6 +516,9 @@ struct ServerDetail {
     startup_command: Option<String>,
     environment: std::collections::BTreeMap<String, String>,
     ports: Vec<CreatePortMapping>,
+    suspended_at: Option<String>,
+    deletion_scheduled_at: Option<String>,
+    deletion_in_progress: bool,
 }
 
 #[derive(Serialize)]
@@ -624,6 +629,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(error) = run_due_backup_schedule(&scheduler_state).await {
                 tracing::warn!(%error, "backup scheduler iteration failed");
             }
+            if let Err(error) = run_due_server_deletion(&scheduler_state).await {
+                tracing::warn!(%error, "server deletion scheduler iteration failed");
+            }
         }
     });
     if state.bootstrap_token.is_none() {
@@ -685,6 +693,16 @@ fn build_router(state: AppState) -> Router {
             put(update_server_template).delete(delete_server_template),
         )
         .route("/api/v1/servers/:server_id", get(get_server))
+        .route("/api/v1/servers/:server_id/suspend", post(suspend_server))
+        .route("/api/v1/servers/:server_id/restore", post(restore_server))
+        .route(
+            "/api/v1/servers/:server_id/delete",
+            post(schedule_server_deletion),
+        )
+        .route(
+            "/api/v1/servers/:server_id/force-delete",
+            post(force_delete_server),
+        )
         .route(
             "/api/v1/servers/:server_id/databases",
             get(list_server_databases).post(create_server_database),
@@ -2517,6 +2535,18 @@ async fn get_server(
                     "could not read server template",
                 )
             })?;
+    let lifecycle = sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+        "SELECT suspended_at, deletion_scheduled_at, deletion_command_id FROM servers WHERE id = ?",
+    )
+    .bind(server_id.to_string())
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not read server lifecycle",
+        )
+    })?;
     Ok(Json(ServerDetail {
         summary,
         template_id: template_id.and_then(|value| Uuid::parse_str(&value).ok()),
@@ -2529,7 +2559,391 @@ async fn get_server(
         })?,
         ports: serde_json::from_str(&ports)
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid server ports"))?,
+        suspended_at: lifecycle.0,
+        deletion_scheduled_at: lifecycle.1,
+        deletion_in_progress: lifecycle.2.is_some(),
     }))
+}
+
+async fn cancel_queued_server_commands(
+    transaction: &mut Transaction<'_, Sqlite>,
+    server_id: &str,
+    reason: &'static str,
+) -> Result<(), ApiError> {
+    sqlx::query("UPDATE node_commands SET status = 'failed', error = ?, payload = NULL, completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), claimed_at = NULL WHERE server_id = ? AND status = 'queued'")
+        .bind(reason).bind(server_id).execute(&mut **transaction).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not cancel pending server commands"))?;
+    sqlx::query("UPDATE backup_schedules SET last_status = 'failed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE server_id = ? AND last_command_id IN (SELECT id FROM node_commands WHERE server_id = ? AND status = 'failed' AND action = 'file_archive')")
+        .bind(server_id).bind(server_id).execute(&mut **transaction).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not update canceled backup state"))?;
+    Ok(())
+}
+
+async fn suspend_server(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    let id = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    let mut transaction = state.pool.begin().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not suspend server",
+        )
+    })?;
+    let row = sqlx::query_as::<_, (String, String, Option<String>, Option<String>, Option<String>)>(
+        "SELECT node_id, status, suspended_at, deletion_scheduled_at, deletion_command_id FROM servers WHERE id = ?",
+    )
+    .bind(id.to_string())
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read server"))?
+    .ok_or(ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    if row.2.is_some() || row.3.is_some() || row.4.is_some() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "server is already suspended or pending deletion",
+        ));
+    }
+    if !matches!(row.1.as_str(), "running" | "offline" | "error") {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "server has an operation in progress",
+        ));
+    }
+    let processing = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM node_commands WHERE server_id = ? AND status = 'processing'",
+    )
+    .bind(id.to_string())
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not check pending operations",
+        )
+    })?;
+    if processing != 0 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "wait for the current server operation to finish",
+        ));
+    }
+    cancel_queued_server_commands(
+        &mut transaction,
+        &server_id,
+        "server suspended by administrator",
+    )
+    .await?;
+    let command_id = if row.1 == "running" {
+        let command_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO node_commands (id, node_id, server_id, action) VALUES (?, ?, ?, 'stop')",
+        )
+        .bind(command_id.to_string())
+        .bind(&row.0)
+        .bind(id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not queue suspension stop",
+            )
+        })?;
+        Some(command_id.to_string())
+    } else {
+        None
+    };
+    sqlx::query("UPDATE servers SET suspended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), status = CASE WHEN ? IS NULL THEN status ELSE 'stopping' END, last_command_id = COALESCE(?, last_command_id), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?")
+        .bind(&command_id).bind(&command_id).bind(id.to_string())
+        .execute(&mut *transaction).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not suspend server"))?;
+    transaction.commit().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not commit suspension",
+        )
+    })?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "server.suspend",
+        "server",
+        Some(&server_id),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn schedule_server_deletion(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    let id = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    let mut transaction = state.pool.begin().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not schedule server deletion",
+        )
+    })?;
+    let row = sqlx::query_as::<_, (String, String, Option<String>, Option<String>)>(
+        "SELECT node_id, status, deletion_scheduled_at, deletion_command_id FROM servers WHERE id = ?",
+    )
+    .bind(id.to_string())
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read server"))?
+    .ok_or(ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    if row.2.is_some() || row.3.is_some() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "server deletion is already scheduled or in progress",
+        ));
+    }
+    if !matches!(row.1.as_str(), "running" | "offline" | "error") {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "server has an operation in progress",
+        ));
+    }
+    let processing = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM node_commands WHERE server_id = ? AND status = 'processing'",
+    )
+    .bind(id.to_string())
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not check pending operations",
+        )
+    })?;
+    if processing != 0 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "wait for the current server operation to finish",
+        ));
+    }
+    cancel_queued_server_commands(&mut transaction, &server_id, "server deletion scheduled")
+        .await?;
+    let command_id = if row.1 == "running" {
+        let command_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO node_commands (id, node_id, server_id, action) VALUES (?, ?, ?, 'stop')",
+        )
+        .bind(command_id.to_string())
+        .bind(&row.0)
+        .bind(id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not queue server stop",
+            )
+        })?;
+        Some(command_id.to_string())
+    } else {
+        None
+    };
+    sqlx::query("UPDATE servers SET suspended_at = COALESCE(suspended_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), deletion_scheduled_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+5 days'), deletion_command_id = NULL, force_delete = 0, status = CASE WHEN ? IS NULL THEN 'offline' ELSE 'stopping' END, last_command_id = COALESCE(?, last_command_id), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?")
+        .bind(&command_id).bind(&command_id).bind(id.to_string())
+        .execute(&mut *transaction).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not schedule server deletion"))?;
+    transaction.commit().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not commit server deletion schedule",
+        )
+    })?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "server.deletion_scheduled",
+        "server",
+        Some(&server_id),
+    )
+    .await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn restore_server(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    let mut transaction = state.pool.begin().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not restore server",
+        )
+    })?;
+    let processing = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM node_commands WHERE server_id = ? AND status = 'processing'",
+    )
+    .bind(&server_id)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not check pending operations",
+        )
+    })?;
+    if processing != 0 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "wait for the current server operation to finish before restoring it",
+        ));
+    }
+    let result = sqlx::query("UPDATE servers SET suspended_at = NULL, deletion_scheduled_at = NULL, deletion_command_id = NULL, force_delete = 0, status = CASE WHEN status = 'stopping' AND EXISTS (SELECT 1 FROM node_commands WHERE server_id = servers.id AND action = 'stop' AND status = 'queued') THEN 'running' WHEN status = 'stopping' THEN 'offline' ELSE status END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND deletion_command_id IS NULL AND (suspended_at IS NOT NULL OR deletion_scheduled_at IS NOT NULL)")
+        .bind(&server_id).execute(&mut *transaction).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not restore server"))?;
+    if result.rows_affected() != 1 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "server is not suspended or deletion has already started",
+        ));
+    }
+    sqlx::query("UPDATE node_commands SET status = 'failed', error = 'server restored by administrator', payload = NULL, completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), claimed_at = NULL WHERE server_id = ? AND action = 'stop' AND status = 'queued'")
+        .bind(&server_id).execute(&mut *transaction).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not cancel queued stop"))?;
+    transaction.commit().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not commit server restore",
+        )
+    })?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "server.restore",
+        "server",
+        Some(&server_id),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn force_delete_server(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    let id = Uuid::parse_str(&server_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    let mut transaction = state.pool.begin().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not force-delete server",
+        )
+    })?;
+    let row = sqlx::query_as::<_, (String, String, Option<String>)>(
+        "SELECT servers.node_id, servers.status, servers.deletion_command_id FROM servers WHERE servers.id = ?",
+    )
+    .bind(id.to_string())
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read server"))?
+    .ok_or(ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    if row.2.is_some() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "server deletion is already in progress",
+        ));
+    }
+    let processing = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM node_commands WHERE server_id = ? AND status = 'processing'",
+    )
+    .bind(id.to_string())
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not check pending operations",
+        )
+    })?;
+    if processing != 0 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "wait for the current server operation to finish",
+        ));
+    }
+    let online = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM nodes WHERE id = ? AND status = 'online' AND revoked_at IS NULL",
+    )
+    .bind(&row.0)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not check node"))?;
+    if online != 1 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "server node must be online for force deletion",
+        ));
+    }
+    let managed_databases =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM server_databases WHERE server_id = ?")
+            .bind(id.to_string())
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not check managed databases",
+                )
+            })?;
+    if managed_databases != 0 && state.server_database.is_none() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "configure ELYNS_SERVER_DATABASE_URL before force-deleting this server",
+        ));
+    }
+    cancel_queued_server_commands(&mut transaction, &server_id, "canceled by force deletion")
+        .await?;
+    let command_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO node_commands (id, node_id, server_id, action) VALUES (?, ?, ?, 'delete')",
+    )
+    .bind(command_id.to_string())
+    .bind(&row.0)
+    .bind(id.to_string())
+    .execute(&mut *transaction)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not queue force deletion",
+        )
+    })?;
+    sqlx::query("UPDATE servers SET suspended_at = COALESCE(suspended_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), deletion_scheduled_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), deletion_command_id = ?, force_delete = 1, status = 'stopping', last_command_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?")
+        .bind(command_id.to_string()).bind(command_id.to_string()).bind(id.to_string())
+        .execute(&mut *transaction).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not mark server for force deletion"))?;
+    transaction.commit().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not commit force deletion",
+        )
+    })?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "server.force_delete",
+        "server",
+        Some(&server_id),
+    )
+    .await?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn list_server_templates(
@@ -2829,13 +3243,21 @@ async fn create_server_database(
     ))?;
     let parsed = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
-    let server_exists = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM servers WHERE id = ?")
-        .bind(&server_id)
-        .fetch_one(&state.pool)
-        .await
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read server"))?;
-    if server_exists == 0 {
+    let server_state = sqlx::query_as::<_, (i64, Option<String>)>(
+        "SELECT COUNT(*), MAX(suspended_at) FROM servers WHERE id = ?",
+    )
+    .bind(&server_id)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read server"))?;
+    if server_state.0 == 0 {
         return Err(ApiError(StatusCode::NOT_FOUND, "server not found"));
+    }
+    if server_state.1.is_some() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "cannot provision a database for a suspended server",
+        ));
     }
     let count =
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM server_databases WHERE server_id = ?")
@@ -3187,6 +3609,39 @@ async fn run_due_backup_schedule(state: &AppState) -> Result<(), sqlx::Error> {
             .bind(schedule_id)
             .execute(&mut *transaction)
             .await?;
+        transaction.commit().await?;
+    }
+}
+
+async fn run_due_server_deletion(state: &AppState) -> Result<(), sqlx::Error> {
+    loop {
+        let mut transaction = state.pool.begin().await?;
+        let candidate = sqlx::query_as::<_, (String, String)>(
+            "SELECT servers.id, servers.node_id FROM servers JOIN nodes ON nodes.id = servers.node_id WHERE servers.deletion_scheduled_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AND servers.deletion_command_id IS NULL AND nodes.status = 'online' AND nodes.revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM node_commands WHERE server_id = servers.id AND status = 'processing') AND (? OR NOT EXISTS (SELECT 1 FROM server_databases WHERE server_id = servers.id)) ORDER BY servers.deletion_scheduled_at LIMIT 1",
+        )
+        .bind(state.server_database.is_some())
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some((server_id, node_id)) = candidate else {
+            transaction.commit().await?;
+            return Ok(());
+        };
+        sqlx::query("UPDATE node_commands SET status = 'failed', error = 'server deletion started', payload = NULL, completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), claimed_at = NULL WHERE server_id = ? AND status = 'queued'")
+            .bind(&server_id).execute(&mut *transaction).await?;
+        sqlx::query("UPDATE backup_schedules SET last_status = 'failed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE server_id = ? AND last_command_id IN (SELECT id FROM node_commands WHERE server_id = ? AND status = 'failed' AND action = 'file_archive')")
+            .bind(&server_id).bind(&server_id).execute(&mut *transaction).await?;
+        let command_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO node_commands (id, node_id, server_id, action) VALUES (?, ?, ?, 'delete')",
+        )
+        .bind(&command_id)
+        .bind(node_id)
+        .bind(&server_id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query("UPDATE servers SET deletion_command_id = ?, last_command_id = ?, status = 'stopping', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?")
+            .bind(&command_id).bind(&command_id).bind(&server_id)
+            .execute(&mut *transaction).await?;
         transaction.commit().await?;
     }
 }
@@ -3926,6 +4381,7 @@ async fn poll_node_command(
                 server_id: Uuid::parse_str(&server_id).ok()?,
                 action: match action.as_str() {
                     "create" => NodeCommandAction::Create,
+                    "delete" => NodeCommandAction::Delete,
                     "reconfigure" => NodeCommandAction::Reconfigure,
                     "send_input" => NodeCommandAction::SendInput,
                     "file_list" => NodeCommandAction::FileList,
@@ -4066,6 +4522,89 @@ async fn report_node_command_result(
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read command"))?
     .ok_or(ApiError(StatusCode::CONFLICT, "command is not pending"))?;
+    if command.1 == "delete" && request.succeeded {
+        let databases = sqlx::query_as::<_, (String, String)>(
+            "SELECT database_name, database_user FROM server_databases WHERE server_id = ?",
+        )
+        .bind(&command.0)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not read server databases",
+            )
+        })?;
+        for (database, user) in &databases {
+            let suffix = Uuid::parse_str(&command.0)
+                .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid server id"))?
+                .simple()
+                .to_string();
+            if database != &format!("elyn_{suffix}") || user != &format!("elynu_{suffix}") {
+                return Err(ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server database metadata failed validation",
+                ));
+            }
+        }
+        if !databases.is_empty() {
+            let mysql = state.server_database.as_ref().ok_or(ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server databases exist but MySQL cleanup is unavailable; configure ELYNS_SERVER_DATABASE_URL before deletion",
+            ))?;
+            for (database, user) in &databases {
+                sqlx::query(&format!("DROP USER IF EXISTS '{user}'@'%'"))
+                    .execute(&mysql.pool)
+                    .await
+                    .map_err(|_| {
+                        ApiError(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "could not remove managed MySQL user; deletion can be retried",
+                        )
+                    })?;
+                sqlx::query(&format!("DROP DATABASE IF EXISTS `{database}`"))
+                    .execute(&mysql.pool)
+                    .await
+                    .map_err(|_| {
+                        ApiError(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "could not remove managed MySQL database; deletion can be retried",
+                        )
+                    })?;
+            }
+        }
+        sqlx::query("DELETE FROM server_databases WHERE server_id = ?")
+            .bind(&command.0)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not remove server database records",
+                )
+            })?;
+        sqlx::query("DELETE FROM servers WHERE id = ?")
+            .bind(&command.0)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not remove server record",
+                )
+            })?;
+        sqlx::query("UPDATE node_commands SET status = 'succeeded', error = NULL, result_json = ?, payload = NULL, completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), claimed_at = NULL WHERE id = ? AND node_id = ? AND status = 'processing'")
+            .bind(output_json).bind(command_id.to_string()).bind(node_id.to_string())
+            .execute(&mut *transaction).await
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not save deletion result"))?;
+        transaction.commit().await.map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not commit server deletion",
+            )
+        })?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let result = sqlx::query(
         "UPDATE node_commands SET status = ?, error = ?, result_json = ?, payload = NULL, completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), claimed_at = NULL WHERE id = ? AND node_id = ? AND status = 'processing'",
     )
@@ -4099,12 +4638,18 @@ async fn report_node_command_result(
         "UPDATE servers SET status = ?, last_error = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND last_command_id = ?",
     )
     .bind(server_status)
-    .bind(if request.succeeded { None } else { error })
-    .bind(command.0)
+    .bind(if request.succeeded { None } else { error.clone() })
+    .bind(&command.0)
     .bind(command_id.to_string())
     .execute(&mut *transaction)
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not update server state"))?;
+    if command.1 == "delete" {
+        sqlx::query("UPDATE servers SET deletion_command_id = NULL, status = 'error', last_error = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND deletion_command_id = ?")
+            .bind(error.clone()).bind(&command.0).bind(command_id.to_string())
+            .execute(&mut *transaction).await
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not schedule deletion retry"))?;
+    }
     transaction.commit().await.map_err(|_| {
         ApiError(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4439,6 +4984,23 @@ async fn authorize_server_access(
     }
     let server_uuid = Uuid::parse_str(server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
+    if permission != "view" {
+        let suspended = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM servers WHERE id = ? AND suspended_at IS NOT NULL",
+        )
+        .bind(server_uuid.to_string())
+        .fetch_one(pool)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not check server state",
+            )
+        })?;
+        if suspended != 0 {
+            return Err(ApiError(StatusCode::FORBIDDEN, "server is suspended"));
+        }
+    }
     let allowed = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM servers WHERE id = ? AND (owner_user_id = ? OR EXISTS (SELECT 1 FROM server_permissions WHERE server_id = servers.id AND user_id = ? AND permission = ?))")
         .bind(server_uuid.to_string()).bind(&actor.id).bind(&actor.id).bind(permission)
         .fetch_one(pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not check server permission"))?;

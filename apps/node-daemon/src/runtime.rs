@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use bollard::{
+    errors::Error as DockerError,
     models::{
         ContainerCreateBody, ContainerStateStatusEnum, HostConfig, Mount, MountBindOptions,
         MountBindOptionsPropagationEnum, MountType, NetworkCreateRequest, PortBinding,
@@ -89,6 +90,7 @@ pub enum ContainerState {
 #[serde(rename_all = "snake_case")]
 pub enum NodeCommandAction {
     Create,
+    Delete,
     Reconfigure,
     SendInput,
     FileList,
@@ -509,14 +511,20 @@ impl Runtime for DockerRuntime {
             .force(force)
             .v(false)
             .build();
-        self.docker
+        match self
+            .docker
             .remove_container(&container_name(id), Some(options))
             .await
-            .map_err(|_| RuntimeError::OperationFailed("remove container"))?;
-        self.docker
-            .remove_network(&network_name(id))
-            .await
-            .map_err(|_| RuntimeError::OperationFailed("remove server network"))
+        {
+            Ok(()) => {}
+            Err(error) if is_docker_not_found(&error) => {}
+            Err(_) => return Err(RuntimeError::OperationFailed("remove container")),
+        }
+        match self.docker.remove_network(&network_name(id)).await {
+            Ok(()) => Ok(()),
+            Err(error) if is_docker_not_found(&error) => Ok(()),
+            Err(_) => Err(RuntimeError::OperationFailed("remove server network")),
+        }
     }
 
     async fn inspect(&self, id: Uuid) -> Result<ContainerState, RuntimeError> {
@@ -544,6 +552,16 @@ impl Runtime for DockerRuntime {
     async fn send_input(&self, id: Uuid, input: &str) -> Result<(), RuntimeError> {
         self.send_console_input(id, input).await
     }
+}
+
+fn is_docker_not_found(error: &DockerError) -> bool {
+    matches!(
+        error,
+        DockerError::DockerResponseServerError {
+            status_code: 404,
+            ..
+        }
+    )
 }
 
 fn bounded_docker_error(message: &str) -> String {

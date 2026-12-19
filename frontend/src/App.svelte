@@ -23,6 +23,9 @@
     startup_command: string | null;
     environment: Record<string, string>;
     ports: Array<{ bind_address: string; host_port: number; container_port: number; protocol: 'tcp' | 'udp' }>;
+    suspended_at: string | null;
+    deletion_scheduled_at: string | null;
+    deletion_in_progress: boolean;
   };
   type ServerConfig = Pick<ServerDetail, 'image' | 'memory_bytes' | 'cpu_millis' | 'process_limit' | 'startup_command' | 'environment' | 'ports'>;
   type NodeCredential = { node_id: string; name: string; token: string };
@@ -573,6 +576,23 @@
     }
   }
 
+  async function adminServerLifecycle(action: 'suspend' | 'delete' | 'restore' | 'force-delete') {
+    if (!selectedServer || authRole !== 'admin') return;
+    if (action === 'force-delete') {
+      const name = window.prompt(`Force delete ${selectedServer.name} permanently? This removes its container, server files, backups, and managed databases. Type the exact server name to continue.`);
+      if (name !== selectedServer.name) return;
+      if (!window.confirm('This cannot be recovered. Permanently delete this server now?')) return;
+    } else if (action === 'delete' && !window.confirm(`Suspend ${selectedServer.name} now and permanently delete it in 5 days? You can restore it before deletion starts.`)) return;
+    else if (action === 'suspend' && !window.confirm(`Suspend ${selectedServer.name}? Its data will be retained.`)) return;
+    try {
+      await adminFetch(`/api/v1/servers/${selectedServer.id}/${action}`, { method: 'POST' });
+      adminNotice = action === 'delete' ? 'Server suspended; deletion is scheduled in 5 days.' : action === 'force-delete' ? 'Force deletion started. The server and its data cannot be recovered.' : action === 'suspend' ? 'Server suspended; its data is retained.' : 'Server restored.';
+      await loadAdminData();
+    } catch (error) {
+      adminError = error instanceof Error ? error.message : 'Server lifecycle operation failed.';
+    }
+  }
+
   async function shareSelectedServer() {
     if (!selectedServer) return;
     const username = window.prompt('Panel username to share with');
@@ -774,7 +794,9 @@
                 <dl><dt>Node</dt><dd>{nodes.find((node) => node.node_id === selectedServer?.node_id)?.name ?? selectedServer.node_id}</dd><dt>Image</dt><dd>{selectedServer.image}</dd><dt>Memory limit</dt><dd>{Math.round(selectedServer.memory_bytes / 1024 / 1024)} MB</dd><dt>CPU limit</dt><dd>{selectedServer.cpu_millis} millicores</dd><dt>Process limit</dt><dd>{selectedServer.process_limit}</dd><dt>Live CPU</dt><dd>{selectedServer.metrics ? `${selectedServer.metrics.cpu_percent.toFixed(1)}%` : 'Waiting for sample'}</dd><dt>Live RAM</dt><dd>{selectedServer.metrics ? `${Math.round(selectedServer.metrics.memory_bytes / 1024 / 1024)} MB` : 'Waiting for sample'}</dd><dt>Network</dt><dd>{selectedServer.metrics ? `RX ${selectedServer.metrics.network_rx_bytes} B · TX ${selectedServer.metrics.network_tx_bytes} B` : 'Waiting for sample'}</dd><dt>Startup</dt><dd>{selectedServer.startup_command ?? 'Image default'}</dd><dt>Ports</dt><dd>{selectedServer.ports.map((port) => `${port.host_port} → ${port.container_port}/${port.protocol}`).join(', ') || 'None'}</dd></dl>
                 <div class="metric-history"><div><strong>Resource history</strong><select aria-label="Metrics time range" bind:value={metricRange} on:change={() => loadMetricHistory(selectedServer?.id ?? '')}><option value="1m">1 minute</option><option value="5m">5 minutes</option><option value="1h">1 hour</option><option value="6h">6 hours</option><option value="24h">24 hours</option><option value="7d">7 days</option></select></div>{#if metricHistory.length > 1}<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="CPU and memory history"><polyline points={cpuPlot} /><polyline class="memory-line" points={memoryPlot} /></svg><small>CPU · {metricHistory.length} samples · {metricHistory[0].sampled_at} to {metricHistory[metricHistory.length - 1].sampled_at}</small>{:else}<small>Waiting for metric samples</small>{/if}</div>
                 {#if selectedServer.last_error}<div class="notice error">{selectedServer.last_error}</div>{/if}
-                <div class="power-actions"><button class="quiet-button bordered" disabled={authRole === 'readonly' || !['offline', 'error'].includes(selectedServer.status)} on:click={editServerConfig}>Edit config</button><button class="primary-button" disabled={authRole === 'readonly' || (selectedServer.status !== 'offline' && selectedServer.status !== 'error')} on:click={() => powerServer('start')}>Start</button><button class="quiet-button bordered" disabled={authRole === 'readonly' || selectedServer.status !== 'running'} on:click={() => powerServer('restart')}>Restart</button><button class="quiet-button bordered" disabled={authRole === 'readonly' || selectedServer.status !== 'running'} on:click={() => powerServer('stop')}>Stop</button><button class="danger-button" disabled={authRole === 'readonly' || selectedServer.status !== 'running'} on:click={() => powerServer('kill')}>Kill</button><button class="quiet-button bordered" disabled={authRole === 'readonly'} on:click={shareSelectedServer}>Share</button></div>
+                {#if selectedServer.suspended_at}<div class="notice">Suspended since {new Date(selectedServer.suspended_at).toLocaleString()}{#if selectedServer.deletion_scheduled_at} · deletion scheduled for {new Date(selectedServer.deletion_scheduled_at).toLocaleString()}{/if}{#if selectedServer.deletion_in_progress} · deletion in progress{/if}</div>{/if}
+                <div class="power-actions"><button class="quiet-button bordered" disabled={authRole === 'readonly' || selectedServer.suspended_at !== null || !['offline', 'error'].includes(selectedServer.status)} on:click={editServerConfig}>Edit config</button><button class="primary-button" disabled={authRole === 'readonly' || selectedServer.suspended_at !== null || (selectedServer.status !== 'offline' && selectedServer.status !== 'error')} on:click={() => powerServer('start')}>Start</button><button class="quiet-button bordered" disabled={authRole === 'readonly' || selectedServer.suspended_at !== null || selectedServer.status !== 'running'} on:click={() => powerServer('restart')}>Restart</button><button class="quiet-button bordered" disabled={authRole === 'readonly' || selectedServer.status !== 'running'} on:click={() => powerServer('stop')}>Stop</button><button class="danger-button" disabled={authRole === 'readonly' || selectedServer.status !== 'running'} on:click={() => powerServer('kill')}>Kill</button><button class="quiet-button bordered" disabled={authRole === 'readonly'} on:click={shareSelectedServer}>Share</button></div>
+                {#if authRole === 'admin'}<div class="power-actions"><strong>Admin lifecycle</strong>{#if selectedServer.deletion_in_progress}<span>Deletion in progress…</span>{:else if selectedServer.suspended_at}<button class="primary-button" on:click={() => adminServerLifecycle('restore')}>Restore</button>{:else}<button class="quiet-button bordered" on:click={() => adminServerLifecycle('suspend')}>Suspend</button><button class="danger-button" on:click={() => adminServerLifecycle('delete')}>Delete in 5 days</button>{/if}<button class="danger-button" disabled={selectedServer.deletion_in_progress || nodes.find((node) => node.node_id === selectedServer?.node_id)?.status !== 'online'} on:click={() => adminServerLifecycle('force-delete')}>Force delete now</button></div>{/if}
               </article>
               <article class="panel backup-schedule-panel">
                 <div class="panel-heading"><div><h3>Backup schedule</h3><p>Runs only when this server is offline and its node is online.</p></div></div>

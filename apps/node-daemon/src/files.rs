@@ -42,6 +42,28 @@ pub struct ServerBackups {
     root: PathBuf,
 }
 
+pub fn remove_server_storage(root: &Path, server_id: Uuid) -> Result<(), FileError> {
+    let canonical_root = match fs::canonicalize(root) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(FileError::Io),
+    };
+    let target = canonical_root.join(server_id.to_string());
+    let metadata = match fs::symlink_metadata(&target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(FileError::Io),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(FileError::InvalidPath);
+    }
+    let canonical_target = fs::canonicalize(&target).map_err(map_io)?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(FileError::InvalidPath);
+    }
+    fs::remove_dir_all(canonical_target).map_err(map_io)
+}
+
 impl ServerBackups {
     pub fn new(backup_root: &Path, server_id: Uuid) -> Result<Self, FileError> {
         fs::create_dir_all(backup_root).map_err(map_io)?;
@@ -914,5 +936,40 @@ mod tests {
         );
         assert!(!temp.path().join("escape").exists());
         assert!(temp.path().join(id.to_string()).join("bad.tar").exists());
+    }
+
+    #[test]
+    fn remove_server_storage_is_scoped_to_the_requested_server() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("servers");
+        let target = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        fs::create_dir_all(root.join(target.to_string())).unwrap();
+        fs::create_dir_all(root.join(other.to_string())).unwrap();
+        fs::write(root.join(target.to_string()).join("world.dat"), b"target").unwrap();
+        fs::write(root.join(other.to_string()).join("world.dat"), b"other").unwrap();
+
+        remove_server_storage(&root, target).unwrap();
+
+        assert!(!root.join(target.to_string()).exists());
+        assert!(root.join(other.to_string()).join("world.dat").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_server_storage_refuses_symlinked_server_directory() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("servers");
+        let outside = temporary.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let target = Uuid::new_v4();
+        symlink(&outside, root.join(target.to_string())).unwrap();
+
+        assert_eq!(
+            remove_server_storage(&root, target),
+            Err(FileError::InvalidPath)
+        );
+        assert!(outside.exists());
     }
 }

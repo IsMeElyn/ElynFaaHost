@@ -699,7 +699,10 @@ async fn run_command(
     runtime: &dyn Runtime,
     command: &NodeCommand,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let current = if matches!(command.action, NodeCommandAction::Create) {
+    let current = if matches!(
+        command.action,
+        NodeCommandAction::Create | NodeCommandAction::Delete
+    ) {
         ContainerState::Unknown
     } else {
         runtime.inspect(command.server_id).await?
@@ -735,6 +738,20 @@ async fn run_command(
                 .into());
             }
             runtime.create(spec).await?;
+            Ok(())
+        }
+        NodeCommandAction::Delete => {
+            runtime.remove(command.server_id, true).await?;
+            let server_root = env::var_os("ELYNS_SERVER_ROOT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("/var/lib/elynfaahost/servers"));
+            let backup_root = env::var_os("ELYNS_BACKUP_ROOT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("/var/lib/elynfaahost/backups"));
+            elynfaahost_node_daemon::files::remove_server_storage(&server_root, command.server_id)
+                .map_err(|_| elynfaahost_node_daemon::runtime::RuntimeError::DataDirectory)?;
+            elynfaahost_node_daemon::files::remove_server_storage(&backup_root, command.server_id)
+                .map_err(|_| elynfaahost_node_daemon::runtime::RuntimeError::DataDirectory)?;
             Ok(())
         }
         NodeCommandAction::SendInput => {
