@@ -28,12 +28,14 @@
   type ServerMetricPoint = { sampled_at: string; cpu_percent: number; memory_bytes: number; network_rx_bytes: number; network_tx_bytes: number };
   type NodeMetricPoint = { sampled_at: string; cpu_percent: number; memory_total_bytes: number; memory_used_bytes: number; load_average: number[]; uptime_seconds: number };
   type UserSummary = { id: string; username: string; role: 'admin' | 'operator' | 'readonly'; disabled: boolean; created_at: string };
-  type Page = 'overview' | 'servers' | 'nodes' | 'users';
+  type AuditEvent = { id: string; actor_username: string | null; action: string; resource_type: string; resource_id: string | null; created_at: string };
+  type Page = 'overview' | 'servers' | 'nodes' | 'users' | 'audit';
   const navItems: Array<{ id: Page; label: string; icon: string }> = [
     { id: 'overview', label: 'Overview', icon: '◫' },
     { id: 'servers', label: 'Servers', icon: '▣' },
     { id: 'nodes', label: 'Nodes', icon: '⌘' },
-    { id: 'users', label: 'Users & Permissions', icon: '♙' }
+    { id: 'users', label: 'Users & Permissions', icon: '♙' },
+    { id: 'audit', label: 'Audit Logs', icon: '≡' }
   ];
 
   let health: HealthResponse | null = null;
@@ -48,6 +50,7 @@
   let nodes: NodeSummary[] = [];
   let servers: ServerSummary[] = [];
   let users: UserSummary[] = [];
+  let auditEvents: AuditEvent[] = [];
   let newUser = { username: '', password: '', role: 'operator' as UserSummary['role'] };
   let selectedServerId = '';
   let selectedServer: ServerDetail | null = null;
@@ -164,6 +167,7 @@
       nodes = nodeRows;
       servers = serverRows;
       users = authRole === 'admin' ? await adminFetch<UserSummary[]>('/api/v1/users') : [];
+      auditEvents = authRole === 'admin' ? await adminFetch<AuditEvent[]>('/api/v1/audit?limit=100') : [];
       if (!serverForm.node_id && nodes.length) serverForm.node_id = nodes[0].node_id;
       if (selectedServerId && servers.some((server) => server.id === selectedServerId)) {
         selectedServer = await adminFetch<ServerDetail>(`/api/v1/servers/${selectedServerId}`);
@@ -534,6 +538,7 @@
     authUsernameDisplay = '';
     authRole = '';
     users = [];
+    auditEvents = [];
     adminNotice = '';
     adminError = '';
   }
@@ -570,7 +575,7 @@
 </script>
 
 <svelte:head>
-  <title>{activePage === 'overview' ? 'Overview' : activePage === 'servers' ? 'Servers' : activePage === 'nodes' ? 'Nodes' : 'Users'} · ElynFaaHost</title>
+  <title>{activePage === 'overview' ? 'Overview' : activePage === 'servers' ? 'Servers' : activePage === 'nodes' ? 'Nodes' : activePage === 'users' ? 'Users' : 'Audit Logs'} · ElynFaaHost</title>
 </svelte:head>
 
 <div class="layout">
@@ -578,7 +583,7 @@
     <a class="brand" href="/" aria-label="ElynFaaHost home"><span class="brand-mark">E</span><span>ElynFaaHost</span></a>
     <div class="workspace"><span class="eyebrow">WORKSPACE</span><span class="workspace-name">Local panel</span><span class="online-dot"></span></div>
     <nav aria-label="Main navigation">
-      {#each navItems.filter((item) => item.id !== 'users' || authRole === 'admin') as item}
+      {#each navItems.filter((item) => !['users', 'audit'].includes(item.id) || authRole === 'admin') as item}
         <button class="nav-item" class:active={activePage === item.id} on:click={() => (activePage = item.id)}><span class="nav-icon">{item.icon}</span>{item.label}</button>
       {/each}
       <div class="nav-item muted-nav" title="Planned for later phases"><span class="nav-icon">·</span>Monitoring</div>
@@ -651,11 +656,16 @@
         {:else}<section class="panel server-list">{#each nodes as node}<button class="server-row" class:selected={selectedNodeId === node.node_id} on:click={() => loadNodeMetricHistory(node.node_id)}><span><strong>{node.name}</strong><small>{node.node_id}{node.last_seen_at ? ` · seen ${node.last_seen_at}` : ''}{node.metrics ? ` · CPU ${node.metrics.cpu_percent.toFixed(0)}% · RAM ${Math.round(node.metrics.memory_used_bytes / 1048576)} / ${Math.round(node.metrics.memory_total_bytes / 1048576)} MB · load ${node.metrics.load_average[0].toFixed(2)}` : ''}</small></span><span class="status-pill" class:running={node.status === 'online'}>{node.status}</span></button>{/each}</section>{/if}
         {#if selectedNodeId && activePage === 'nodes'}<article class="panel metric-history"><div><strong>Node resource history</strong><select aria-label="Node metrics range" bind:value={metricRange} on:change={() => loadNodeMetricHistory(selectedNodeId, metricRange)}><option value="1m">1 minute</option><option value="5m">5 minutes</option><option value="1h">1 hour</option><option value="6h">6 hours</option><option value="24h">24 hours</option><option value="7d">7 days</option></select></div>{#if nodeMetricHistory.length > 1}<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="Node CPU and memory history"><polyline points={nodeCpuPlot} /><polyline class="memory-line" points={nodeMemoryPlot} /></svg><small>{nodeMetricHistory.length} samples · {nodeMetricHistory[0].sampled_at} to {nodeMetricHistory[nodeMetricHistory.length - 1].sampled_at}</small>{:else}<small>Waiting for metric samples</small>{/if}</article>{/if}
         {#if newNodeCredential}<article class="panel credential-panel"><div><h3>Node token · shown once</h3><p>Set ELYNS_NODE_ID and ELYNS_NODE_TOKEN on the node daemon.</p></div><label>Node ID<input readonly value={newNodeCredential.node_id} /></label><label>Token<input readonly value={newNodeCredential.token} /></label><button class="quiet-button" on:click={() => (newNodeCredential = null)}>Dismiss</button></article>{/if}
-      {:else}
+      {:else if activePage === 'users'}
         <div class="page-heading"><div><div class="eyebrow">ACCESS CONTROL</div><h1>Users & Permissions</h1><p class="subheading">Manage panel accounts, roles, and active sessions.</p></div></div>
         {#if authRole !== 'admin'}<article class="panel empty-state"><strong>Administrator role required</strong></article>{:else}
           <form class="panel user-create-form" on:submit={createPanelUser}><label>Username<input bind:value={newUser.username} required minlength="3" maxlength="64" autocomplete="off" /></label><label>Temporary password<input type="password" bind:value={newUser.password} required minlength="12" autocomplete="new-password" /></label><label>Role<select bind:value={newUser.role}><option value="operator">Operator</option><option value="readonly">Read only</option><option value="admin">Administrator</option></select></label><button class="primary-button">Create user</button></form>
           <section class="panel user-list">{#each users as user}<div class="user-row"><span><strong>{user.username}</strong><small>{user.disabled ? 'Disabled' : `Created ${user.created_at}`}</small></span><select aria-label={`Role for ${user.username}`} value={user.role} disabled={user.disabled} on:change={(event) => changePanelUserRole(user.id, event.currentTarget.value)}><option value="admin">Administrator</option><option value="operator">Operator</option><option value="readonly">Read only</option></select><button class="quiet-button bordered" disabled={user.disabled} on:click={() => resetPanelUserPassword(user)}>Reset password</button><button class="danger-button" disabled={user.disabled || user.username === authUsernameDisplay} on:click={() => disablePanelUser(user)}>{user.disabled ? 'Disabled' : 'Disable'}</button></div>{/each}</section>
+        {/if}
+      {:else}
+        <div class="page-heading"><div><div class="eyebrow">SECURITY</div><h1>Audit Logs</h1><p class="subheading">Recent account, node, server, console, and file operations.</p></div></div>
+        {#if authRole !== 'admin'}<article class="panel empty-state"><strong>Administrator role required</strong></article>{:else}
+          <section class="panel audit-list">{#if auditEvents.length === 0}<p class="console-empty">No audit events recorded yet.</p>{/if}{#each auditEvents as event}<div class="audit-row"><time>{event.created_at}</time><strong>{event.actor_username ?? 'System'}</strong><span>{event.action}</span><small>{event.resource_type}{event.resource_id ? ` · ${event.resource_id}` : ''}</small></div>{/each}</section>
         {/if}
       {/if}
       <footer>ELY N FAA HOST <span>·</span> PHASE 3 PREVIEW</footer>

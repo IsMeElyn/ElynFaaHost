@@ -6,11 +6,13 @@
 
 ## User sessions
 
-`GET /api/v1/auth/status` reports whether initial setup is required. `POST /api/v1/auth/setup` accepts `{"username":"admin","password":"at least 12 characters"}` and requires the bootstrap bearer token. It creates the first administrator once; later setup requests return `409`. Passwords are hashed with Argon2id. `POST /api/v1/auth/login` accepts username/password and sets a 12-hour opaque session cookie (`HttpOnly`, `Secure`, `SameSite=Strict`). `GET /api/v1/auth/me` reports the active session user, and `POST /api/v1/auth/logout` revokes the server-side session. Management routes use the session after setup; bootstrap access is accepted only before the first administrator exists.
+`GET /api/v1/auth/status` reports whether initial setup is required. `POST /api/v1/auth/setup` accepts `{"username":"admin","password":"at least 12 characters"}` and requires the bootstrap bearer token. It creates the first administrator once; later setup requests return `409`. Passwords are hashed with Argon2id. Login failures use a per-username exponential cooldown after five failures (up to 32 seconds); cooldown state is in memory and resets when the panel restarts. `POST /api/v1/auth/login` accepts username/password and sets a 12-hour opaque session cookie (`HttpOnly`, `Secure`, `SameSite=Strict`). `GET /api/v1/auth/me` reports the active session user, and `POST /api/v1/auth/logout` revokes the server-side session. Management routes use the session after setup; bootstrap access is accepted only before the first administrator exists.
 
 ## User management
 
 Administrators can list and create accounts with `GET/POST /api/v1/users`. New-user JSON is `{"username":"operator1","password":"at least 12 characters","role":"operator|readonly|admin"}`. `POST /api/v1/users/{user_id}/password` changes a password and revokes all sessions for that user. `POST /api/v1/users/{user_id}/role` accepts `{"role":"admin|operator|readonly"}`. `POST /api/v1/users/{user_id}/disable` disables the user and revokes sessions. The last active administrator cannot be demoted or disabled. Read-only users can view node/server data and metrics; only operators and administrators can change server state or files; node credentials and user management are administrator-only.
+
+`GET /api/v1/audit?limit=100` returns the latest 1–200 audit records and is administrator-only. Records include the actor username, action, resource type/ID, and timestamp; secrets and passwords are never included.
 
 ## Node management
 

@@ -33,6 +33,7 @@ struct AppState {
     bootstrap_token: Option<String>,
     console_events: tokio::sync::broadcast::Sender<ConsoleEvent>,
     console_tickets: Arc<Mutex<HashMap<String, (Uuid, Instant)>>>,
+    login_failures: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -172,6 +173,21 @@ struct UserSummary {
     username: String,
     role: String,
     disabled: bool,
+    created_at: String,
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    limit: Option<u16>,
+}
+
+#[derive(Serialize)]
+struct AuditEvent {
+    id: String,
+    actor_username: Option<String>,
+    action: String,
+    resource_type: String,
+    resource_id: Option<String>,
     created_at: String,
 }
 
@@ -424,6 +440,7 @@ struct ErrorResponse {
     error: &'static str,
 }
 
+#[derive(Debug)]
 struct ApiError(StatusCode, &'static str);
 
 impl IntoResponse for ApiError {
@@ -468,6 +485,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|token| token.len() >= 32),
         console_events: tokio::sync::broadcast::channel(256).0,
         console_tickets: Arc::new(Mutex::new(HashMap::new())),
+        login_failures: Arc::new(Mutex::new(HashMap::new())),
     };
     if state.bootstrap_token.is_none() {
         tracing::warn!(
@@ -497,6 +515,7 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/users/:user_id/role", post(change_user_role))
         .route("/api/v1/users/:user_id/disable", post(disable_user))
+        .route("/api/v1/audit", get(list_audit_events))
         .route("/api/v1/nodes", get(list_nodes).post(register_node))
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/:server_id", get(get_server))
@@ -625,8 +644,9 @@ async fn setup_admin(
             "initial administrator is already configured",
         ));
     }
+    let admin_id = Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES (?, ?, ?, 'admin')")
-        .bind(Uuid::new_v4().to_string())
+        .bind(&admin_id)
         .bind(request.username.trim())
         .bind(password_hash)
         .execute(&mut *transaction)
@@ -643,6 +663,14 @@ async fn setup_admin(
             "could not finish account setup",
         )
     })?;
+    write_audit_event(
+        &state.pool,
+        Some(&admin_id),
+        "initial_admin_setup",
+        "user",
+        Some(&admin_id),
+    )
+    .await?;
     Ok(StatusCode::CREATED)
 }
 
@@ -661,11 +689,58 @@ async fn auth_status(State(state): State<AppState>) -> Result<Json<AuthStatus>, 
     }))
 }
 
+fn login_is_throttled(
+    attempts: &Mutex<HashMap<String, (u32, Instant)>>,
+    key: &str,
+) -> Result<bool, ApiError> {
+    let mut attempts = attempts.lock().map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "login protection unavailable",
+        )
+    })?;
+    attempts.retain(|_, (_, last)| last.elapsed() < Duration::from_secs(3600));
+    if let Some((failures, last)) = attempts.get(key) {
+        if *failures >= 5 {
+            let delay = 1_u64 << (*failures - 5).min(5);
+            return Ok(last.elapsed() < Duration::from_secs(delay));
+        }
+    }
+    Ok(false)
+}
+
+fn record_login_failure(
+    attempts: &Mutex<HashMap<String, (u32, Instant)>>,
+    key: String,
+) -> Result<(), ApiError> {
+    let mut attempts = attempts.lock().map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "login protection unavailable",
+        )
+    })?;
+    if attempts.len() >= 10_000 {
+        attempts.retain(|_, (_, last)| last.elapsed() < Duration::from_secs(3600));
+    }
+    let entry = attempts.entry(key).or_insert((0, Instant::now()));
+    entry.0 = entry.0.saturating_add(1).min(10);
+    entry.1 = Instant::now();
+    Ok(())
+}
+
 async fn login(
     State(state): State<AppState>,
     Json(request): Json<LoginRequest>,
 ) -> Result<(StatusCode, HeaderMap, Json<AuthenticatedUser>), ApiError> {
+    let throttle_key = request.username.trim().to_ascii_lowercase();
+    if login_is_throttled(&state.login_failures, &throttle_key)? {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many login attempts; retry later",
+        ));
+    }
     if request.username.len() > 64 || request.password.len() > 1024 {
+        record_login_failure(&state.login_failures, throttle_key)?;
         return Err(ApiError(
             StatusCode::UNAUTHORIZED,
             "invalid username or password",
@@ -674,9 +749,17 @@ async fn login(
     let row = sqlx::query_as::<_, (String, String, String, Option<String>, String)>(
         "SELECT id, username, password_hash, disabled_at, role FROM users WHERE username = ? COLLATE NOCASE",
     ).bind(request.username.trim()).fetch_optional(&state.pool).await
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read account"))?
-        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid username or password"))?;
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read account"))?;
+    let Some(row) = row else {
+        let _ = hash_password(request.password).await?;
+        record_login_failure(&state.login_failures, throttle_key)?;
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "invalid username or password",
+        ));
+    };
     if row.3.is_some() || !verify_password(request.password, row.2).await? {
+        record_login_failure(&state.login_failures, throttle_key)?;
         return Err(ApiError(
             StatusCode::UNAUTHORIZED,
             "invalid username or password",
@@ -687,6 +770,17 @@ async fn login(
     sqlx::query("INSERT INTO user_sessions (token_hash, user_id, expires_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+12 hours'))")
         .bind(session_hash.to_vec()).bind(&row.0).execute(&state.pool).await
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not create session"))?;
+    state
+        .login_failures
+        .lock()
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "login protection unavailable",
+            )
+        })?
+        .remove(&throttle_key);
+    write_audit_event(&state.pool, Some(&row.0), "login", "user", Some(&row.0)).await?;
     let mut response_headers = HeaderMap::new();
     let cookie = HeaderValue::from_str(&format!(
         "elyn_session={session_token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=43200"
@@ -756,6 +850,7 @@ async fn create_user(
         .execute(&state.pool)
         .await
         .map_err(|_| ApiError(StatusCode::CONFLICT, "username is already in use"))?;
+    audit_request(&state.pool, &headers, "user.create", "user", Some(&id)).await?;
     let (created_at,): (String,) = sqlx::query_as("SELECT created_at FROM users WHERE id = ?")
         .bind(&id)
         .fetch_one(&state.pool)
@@ -829,6 +924,14 @@ async fn change_user_password(
             "could not update password",
         )
     })?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "user.password_change",
+        "user",
+        Some(&user_id),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -858,6 +961,14 @@ async fn change_user_role(
             "cannot remove the last active administrator",
         ));
     }
+    audit_request(
+        &state.pool,
+        &headers,
+        "user.role_change",
+        "user",
+        Some(&user_id),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -910,7 +1021,75 @@ async fn disable_user(
         .commit()
         .await
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not disable user"))?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "user.disable",
+        "user",
+        Some(&user_id),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_audit_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<Vec<AuditEvent>>, ApiError> {
+    authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    let limit = query.limit.unwrap_or(100).clamp(1, 200);
+    let rows = sqlx::query_as::<_, (String, Option<String>, String, String, Option<String>, String)>("SELECT audit_events.id, users.username, audit_events.action, audit_events.resource_type, audit_events.resource_id, audit_events.created_at FROM audit_events LEFT JOIN users ON users.id = audit_events.actor_user_id ORDER BY audit_events.created_at DESC, audit_events.id DESC LIMIT ?")
+        .bind(limit).fetch_all(&state.pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read audit events"))?;
+    Ok(Json(
+        rows.into_iter()
+            .map(
+                |(id, actor_username, action, resource_type, resource_id, created_at)| AuditEvent {
+                    id,
+                    actor_username,
+                    action,
+                    resource_type,
+                    resource_id,
+                    created_at,
+                },
+            )
+            .collect(),
+    ))
+}
+
+async fn audit_request(
+    pool: &SqlitePool,
+    headers: &HeaderMap,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<&str>,
+) -> Result<(), ApiError> {
+    let actor_id = if session_cookie(headers).is_some() {
+        Some(authenticated_user(pool, headers).await?.id)
+    } else {
+        None
+    };
+    write_audit_event(
+        pool,
+        actor_id.as_deref(),
+        action,
+        resource_type,
+        resource_id,
+    )
+    .await
+}
+
+async fn write_audit_event(
+    pool: &SqlitePool,
+    actor_user_id: Option<&str>,
+    action: &str,
+    resource_type: &str,
+    resource_id: Option<&str>,
+) -> Result<(), ApiError> {
+    sqlx::query("INSERT INTO audit_events (id, actor_user_id, action, resource_type, resource_id) VALUES (?, ?, ?, ?, ?)")
+        .bind(Uuid::new_v4().to_string()).bind(actor_user_id).bind(action).bind(resource_type).bind(resource_id)
+        .execute(pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not record audit event"))?;
+    Ok(())
 }
 
 fn validate_role(role: &str) -> Result<(), ApiError> {
@@ -929,11 +1108,21 @@ async fn logout(
     headers: HeaderMap,
 ) -> Result<(StatusCode, HeaderMap), ApiError> {
     if let Some(token) = session_cookie(&headers) {
+        let actor = sqlx::query_scalar::<_, String>(
+            "SELECT user_id FROM user_sessions WHERE token_hash = ?",
+        )
+        .bind(token_hash(token).to_vec())
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read session"))?;
         sqlx::query("DELETE FROM user_sessions WHERE token_hash = ?")
             .bind(token_hash(token).to_vec())
             .execute(&state.pool)
             .await
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not end session"))?;
+        if let Some(actor) = actor {
+            write_audit_event(&state.pool, Some(&actor), "logout", "user", Some(&actor)).await?;
+        }
     }
     let mut response_headers = HeaderMap::new();
     response_headers.insert(
@@ -1126,6 +1315,14 @@ async fn send_console_input(
     sqlx::query("INSERT INTO node_commands (id, node_id, server_id, action, payload) VALUES (?, ?, ?, 'send_input', ?)")
         .bind(command_id.to_string()).bind(row.0).bind(server_uuid.to_string()).bind(payload)
         .execute(&state.pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not queue console input"))?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "console.input",
+        "server",
+        Some(&server_id),
+    )
+    .await?;
     Ok((StatusCode::ACCEPTED, Json(CommandResponse { command_id })))
 }
 
@@ -1374,6 +1571,14 @@ async fn queue_file_payload(
     sqlx::query("INSERT INTO node_commands (id, node_id, server_id, action, payload) VALUES (?, ?, ?, ?, ?)")
         .bind(command_id.to_string()).bind(node_id).bind(server_uuid.to_string()).bind(action.as_str()).bind(payload.to_string())
         .execute(&state.pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not queue file operation"))?;
+    audit_request(
+        &state.pool,
+        &headers,
+        action.as_str(),
+        "server",
+        Some(&server_id),
+    )
+    .await?;
     Ok((StatusCode::ACCEPTED, Json(CommandResponse { command_id })))
 }
 
@@ -1416,6 +1621,14 @@ async fn queue_file_operation(
     sqlx::query("INSERT INTO node_commands (id, node_id, server_id, action, payload) VALUES (?, ?, ?, ?, ?)")
         .bind(command_id.to_string()).bind(node_id).bind(server_uuid.to_string()).bind(action.as_str()).bind(payload)
         .execute(&state.pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not queue file operation"))?;
+    audit_request(
+        &state.pool,
+        &headers,
+        action.as_str(),
+        "server",
+        Some(&server_id),
+    )
+    .await?;
     Ok((StatusCode::ACCEPTED, Json(CommandResponse { command_id })))
 }
 
@@ -1628,6 +1841,14 @@ async fn register_node(
     .execute(&state.pool)
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not register node"))?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "node.create",
+        "node",
+        Some(&node_id.to_string()),
+    )
+    .await?;
 
     Ok((
         StatusCode::CREATED,
@@ -1939,6 +2160,14 @@ async fn create_server(
         .commit()
         .await
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not save server"))?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "server.create",
+        "server",
+        Some(&server_id.to_string()),
+    )
+    .await?;
     let row = load_server_summary(&state.pool, server_id).await?;
     Ok((
         StatusCode::ACCEPTED,
@@ -2019,6 +2248,14 @@ async fn power_server(
             "could not save server action",
         )
     })?;
+    audit_request(
+        &state.pool,
+        &headers,
+        request.action.as_command().as_str(),
+        "server",
+        Some(&server_id.to_string()),
+    )
+    .await?;
     Ok((StatusCode::ACCEPTED, Json(CommandResponse { command_id })))
 }
 
@@ -2117,6 +2354,14 @@ async fn update_server_config(
             "could not save configuration update",
         )
     })?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "server.config_update",
+        "server",
+        Some(&server_id.to_string()),
+    )
+    .await?;
     Ok((StatusCode::ACCEPTED, Json(CommandResponse { command_id })))
 }
 
@@ -2620,6 +2865,14 @@ async fn rotate_node_credential(
             "node credential changed; retry rotation",
         ));
     }
+    audit_request(
+        &state.pool,
+        &headers,
+        "node.credential_rotate",
+        "node",
+        Some(&node_id.to_string()),
+    )
+    .await?;
 
     Ok(Json(NodeCredentialResponse {
         node_id,
@@ -2653,6 +2906,14 @@ async fn revoke_node_credential(
     .execute(&state.pool)
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not cancel node commands"))?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "node.credential_revoke",
+        "node",
+        Some(&node_id.to_string()),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2803,6 +3064,7 @@ mod tests {
                 bootstrap_token: Some("bootstrap-secret-012345678901234567890".to_owned()),
                 console_events,
                 console_tickets: Arc::new(Mutex::new(HashMap::new())),
+                login_failures: Arc::new(Mutex::new(HashMap::new())),
             }),
             receiver,
         )
@@ -3040,6 +3302,16 @@ mod tests {
         let me = app.clone().oneshot(me_request).await.unwrap();
         assert_eq!(me.status(), StatusCode::OK);
         assert_eq!(response_json(me).await["username"], "admin");
+        let mut audit_request = request("GET", "/api/v1/audit", None, None);
+        audit_request
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+        let audit = response_json(app.clone().oneshot(audit_request).await.unwrap()).await;
+        assert!(audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["action"] == "login"));
         let mut logout_request = request("POST", "/api/v1/auth/logout", None, None);
         logout_request
             .headers_mut()
@@ -3058,6 +3330,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn login_throttle_uses_bounded_exponential_cooldown() {
+        let attempts = Mutex::new(HashMap::new());
+        for _ in 0..4 {
+            record_login_failure(&attempts, "admin".to_owned()).unwrap();
+        }
+        assert!(!login_is_throttled(&attempts, "admin").unwrap());
+        record_login_failure(&attempts, "admin".to_owned()).unwrap();
+        assert!(login_is_throttled(&attempts, "admin").unwrap());
+        attempts.lock().unwrap().insert(
+            "admin".to_owned(),
+            (10, Instant::now() - Duration::from_secs(40)),
+        );
+        assert!(!login_is_throttled(&attempts, "admin").unwrap());
+    }
+
     #[tokio::test]
     async fn node_provisioning_is_disabled_without_bootstrap_token() {
         let pool = SqlitePoolOptions::new()
@@ -3074,6 +3362,7 @@ mod tests {
             bootstrap_token: None,
             console_events: tokio::sync::broadcast::channel(256).0,
             console_tickets: Arc::new(Mutex::new(HashMap::new())),
+            login_failures: Arc::new(Mutex::new(HashMap::new())),
         });
         let response = app
             .oneshot(request(

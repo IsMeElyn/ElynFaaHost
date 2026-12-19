@@ -49,18 +49,18 @@
 - Added bounded TAR archive creation/extraction in the node command pipeline and Files UI. Archives and extracted payloads are capped at 1 MiB/500 entries; extraction rejects traversal paths and link entries. Migration `0015` extends queued command actions.
 - Added panel console forwarding assertions for authenticated node stdout/stderr log ingestion; existing one-use ticket and WebSocket route remain connected to the dashboard console.
 - Phase 4 is complete. Workspace tests, Clippy, Svelte checks, and production build passed. Docker-backed live metrics and console behavior still require a configured Engine for runtime validation.
-- Phase 5 progress: one-time bootstrap-protected administrator setup, Argon2id password hashing, and opaque 12-hour server-side sessions with HttpOnly/Secure/SameSite cookies. Dashboard supports initial setup, login, session restore, logout, and Users & Permissions. Management routes require sessions after setup. `admin`, `operator`, and `readonly` roles are enforced by APIs; node/account administration is admin-only and read-only users cannot mutate servers. Password reset/disable revokes sessions, and the last admin cannot be demoted or disabled. Tests cover setup, login, role authorization, revocation, and these safeguards.
+- Phase 5 progress: one-time bootstrap-protected administrator setup, Argon2id password hashing, and opaque 12-hour server-side sessions with HttpOnly/Secure/SameSite cookies. Dashboard supports initial setup, login, session restore, logout, Users & Permissions, and Audit Logs. Management routes require sessions after setup. `admin`, `operator`, and `readonly` roles are enforced; node/account administration is admin-only and read-only users cannot mutate servers. Password reset/disable revokes sessions, and the last admin cannot be demoted or disabled. Login failures receive bounded per-username cooldowns. Audit records cover account, node credential, server lifecycle/config, console input, and file operations; secrets are excluded. Tests cover setup, login, roles, revocation, last-admin protection, and throttle behavior.
 
 ## Known issues / blockers
 
 - Rustup is installed under `~/.cargo/bin`, which is not in this agent shell's `PATH`; commands work when that directory is prepended.
 - Installer currently performs diagnostics only; it does not install software or modify the host.
 - Recent event feed and richer per-server activity views are not implemented; monitoring graphs and bounded metric history are connected.
-- Login throttling, audit logs, API tokens, and server ownership/subuser permissions remain outstanding in Phase 5.
+- API tokens and server ownership/subuser permissions remain outstanding in Phase 5; login throttling and audit coverage are initial implementations and need deployment review.
 - Server deletion/reinstall and customer accounts/ownership are not implemented yet.
 - Docker Engine create/start/stop/restart/kill has not been exercised against a live Engine in this environment.
 - Docker Engine reconfiguration has not been exercised against a live Engine. If recreation fails after removing the old container, the persistent server directory remains, and the panel marks the server `error` for recovery.
 
 ## Next task
 
-Continue Phase 5 with login throttling, audit logging, API tokens, and server ownership/subuser permissions. Later backlog: server deletion/reinstall, customer accounts/ownership, and remaining Phase 6 features. Verify Docker-backed metrics and console against a configured Engine when available.
+Continue Phase 5 with server ownership/subuser permissions and scoped API tokens, then review the security controls under deployment conditions. Later backlog: server deletion/reinstall and remaining Phase 6 features. Verify Docker-backed metrics and console against a configured Engine when available.
