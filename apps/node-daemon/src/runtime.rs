@@ -6,11 +6,12 @@ use bollard::{
         RestartPolicy, RestartPolicyNameEnum,
     },
     query_parameters::{
-        AttachContainerOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
-        StatsOptionsBuilder,
+        AttachContainerOptionsBuilder, CreateImageOptionsBuilder, LogsOptionsBuilder,
+        RemoveContainerOptionsBuilder, StatsOptionsBuilder,
     },
     Docker, API_DEFAULT_VERSION,
 };
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -396,6 +397,29 @@ impl Runtime for DockerRuntime {
             return Err(RuntimeError::OperationFailed(
                 "container name is already in use",
             ));
+        }
+        if self
+            .docker
+            .inspect_image(
+                &spec.image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .is_err()
+        {
+            self.docker
+                .create_image(
+                    Some(
+                        CreateImageOptionsBuilder::default()
+                            .from_image(&spec.image)
+                            .build(),
+                    ),
+                    None,
+                    None,
+                )
+                .try_for_each(|_| async { Ok(()) })
+                .await
+                .map_err(|_| RuntimeError::OperationFailed("pull server image"))?;
         }
         let data_dir = server_data_dir(&self.server_root, spec.id)?;
         let network_name = network_name(spec.id);

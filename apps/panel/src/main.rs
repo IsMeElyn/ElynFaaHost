@@ -9,7 +9,7 @@ use axum::{
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use rand::{rngs::OsRng, RngCore};
@@ -350,6 +350,8 @@ struct CommandResultRequest {
 
 #[derive(Deserialize)]
 struct CreateServerRequest {
+    #[serde(default)]
+    template_id: Option<Uuid>,
     node_id: Uuid,
     name: String,
     image: String,
@@ -359,6 +361,36 @@ struct CreateServerRequest {
     startup_command: Option<String>,
     environment: std::collections::BTreeMap<String, String>,
     ports: Vec<CreatePortMapping>,
+}
+
+#[derive(Deserialize)]
+struct TemplateRequest {
+    name: String,
+    description: String,
+    image: String,
+    startup_command: Option<String>,
+    environment: std::collections::BTreeMap<String, String>,
+    ports: Vec<CreatePortMapping>,
+    memory_bytes: u64,
+    cpu_millis: u32,
+    process_limit: u32,
+    supported_versions: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ServerTemplate {
+    id: Uuid,
+    name: String,
+    description: String,
+    image: String,
+    startup_command: Option<String>,
+    environment: std::collections::BTreeMap<String, String>,
+    ports: Vec<CreatePortMapping>,
+    memory_bytes: u64,
+    cpu_millis: u32,
+    process_limit: u32,
+    supported_versions: Vec<String>,
+    is_builtin: bool,
 }
 
 #[derive(Deserialize)]
@@ -426,6 +458,7 @@ struct ServerSummary {
 struct ServerDetail {
     #[serde(flatten)]
     summary: ServerSummary,
+    template_id: Option<Uuid>,
     startup_command: Option<String>,
     environment: std::collections::BTreeMap<String, String>,
     ports: Vec<CreatePortMapping>,
@@ -566,6 +599,14 @@ fn build_router(state: AppState) -> Router {
             get(list_node_allocations),
         )
         .route("/api/v1/servers", get(list_servers).post(create_server))
+        .route(
+            "/api/v1/templates",
+            get(list_server_templates).post(create_server_template),
+        )
+        .route(
+            "/api/v1/templates/:template_id",
+            put(update_server_template).delete(delete_server_template),
+        )
         .route("/api/v1/servers/:server_id", get(get_server))
         .route(
             "/api/v1/servers/:server_id/backups/schedule",
@@ -2223,8 +2264,20 @@ async fn get_server(
         updated,
         metrics,
     ))?;
+    let template_id =
+        sqlx::query_scalar::<_, Option<String>>("SELECT template_id FROM servers WHERE id = ?")
+            .bind(server_id.to_string())
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not read server template",
+                )
+            })?;
     Ok(Json(ServerDetail {
         summary,
+        template_id: template_id.and_then(|value| Uuid::parse_str(&value).ok()),
         startup_command: startup,
         environment: serde_json::from_str(&environment).map_err(|_| {
             ApiError(
@@ -2235,6 +2288,250 @@ async fn get_server(
         ports: serde_json::from_str(&ports)
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid server ports"))?,
     }))
+}
+
+async fn list_server_templates(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ServerTemplate>>, ApiError> {
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    let ids = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM server_templates ORDER BY is_builtin DESC, name COLLATE NOCASE",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not list server templates",
+        )
+    })?;
+    let mut templates = Vec::with_capacity(ids.len());
+    for id in ids {
+        let id = Uuid::parse_str(&id).map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid server template id",
+            )
+        })?;
+        templates.push(load_server_template(&state.pool, id).await?);
+    }
+    Ok(Json(templates))
+}
+
+async fn create_server_template(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<TemplateRequest>,
+) -> Result<(StatusCode, Json<ServerTemplate>), ApiError> {
+    authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    validate_template_request(&request)?;
+    let id = Uuid::new_v4();
+    let (environment, ports, versions) = serialize_template_fields(&request)?;
+    sqlx::query("INSERT INTO server_templates (id, name, description, image, startup_command, environment_json, ports_json, memory_bytes, cpu_millis, process_limit, supported_versions_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(id.to_string())
+        .bind(request.name.trim())
+        .bind(request.description.trim())
+        .bind(&request.image)
+        .bind(&request.startup_command)
+        .bind(environment)
+        .bind(ports)
+        .bind(request.memory_bytes as i64)
+        .bind(i64::from(request.cpu_millis))
+        .bind(i64::from(request.process_limit))
+        .bind(versions)
+        .execute(&state.pool)
+        .await
+        .map_err(|_| ApiError(StatusCode::CONFLICT, "template name already exists or could not be saved"))?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "template.create",
+        "template",
+        Some(&id.to_string()),
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(load_server_template(&state.pool, id).await?),
+    ))
+}
+
+async fn update_server_template(
+    State(state): State<AppState>,
+    Path(template_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<TemplateRequest>,
+) -> Result<Json<ServerTemplate>, ApiError> {
+    authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    validate_template_request(&request)?;
+    let id = Uuid::parse_str(&template_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "template not found"))?;
+    let (environment, ports, versions) = serialize_template_fields(&request)?;
+    let updated = sqlx::query("UPDATE server_templates SET name = ?, description = ?, image = ?, startup_command = ?, environment_json = ?, ports_json = ?, memory_bytes = ?, cpu_millis = ?, process_limit = ?, supported_versions_json = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?")
+        .bind(request.name.trim())
+        .bind(request.description.trim())
+        .bind(&request.image)
+        .bind(&request.startup_command)
+        .bind(environment)
+        .bind(ports)
+        .bind(request.memory_bytes as i64)
+        .bind(i64::from(request.cpu_millis))
+        .bind(i64::from(request.process_limit))
+        .bind(versions)
+        .bind(id.to_string())
+        .execute(&state.pool)
+        .await
+        .map_err(|_| ApiError(StatusCode::CONFLICT, "template name already exists or could not be saved"))?;
+    if updated.rows_affected() != 1 {
+        return Err(ApiError(StatusCode::NOT_FOUND, "template not found"));
+    }
+    audit_request(
+        &state.pool,
+        &headers,
+        "template.update",
+        "template",
+        Some(&template_id),
+    )
+    .await?;
+    Ok(Json(load_server_template(&state.pool, id).await?))
+}
+
+async fn delete_server_template(
+    State(state): State<AppState>,
+    Path(template_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    let id = Uuid::parse_str(&template_id)
+        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "template not found"))?;
+    let builtin =
+        sqlx::query_scalar::<_, i64>("SELECT is_builtin FROM server_templates WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not check template",
+                )
+            })?
+            .ok_or(ApiError(StatusCode::NOT_FOUND, "template not found"))?;
+    if builtin != 0 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "built-in templates cannot be deleted",
+        ));
+    }
+    sqlx::query("DELETE FROM server_templates WHERE id = ?")
+        .bind(id.to_string())
+        .execute(&state.pool)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not delete template",
+            )
+        })?;
+    audit_request(
+        &state.pool,
+        &headers,
+        "template.delete",
+        "template",
+        Some(&template_id),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn load_server_template(pool: &SqlitePool, id: Uuid) -> Result<ServerTemplate, ApiError> {
+    let row = sqlx::query_as::<_, (String, String, String, String, Option<String>, String, String, i64, i64, i64, String, i64)>(
+        "SELECT id, name, description, image, startup_command, environment_json, ports_json, memory_bytes, cpu_millis, process_limit, supported_versions_json, is_builtin FROM server_templates WHERE id = ?",
+    )
+    .bind(id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read server template"))?
+    .ok_or(ApiError(StatusCode::NOT_FOUND, "template not found"))?;
+    Ok(ServerTemplate {
+        id: Uuid::parse_str(&row.0)
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid template id"))?,
+        name: row.1,
+        description: row.2,
+        image: row.3,
+        startup_command: row.4,
+        environment: serde_json::from_str(&row.5).map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid template environment",
+            )
+        })?,
+        ports: serde_json::from_str(&row.6).map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid template port mappings",
+            )
+        })?,
+        memory_bytes: u64::try_from(row.7)
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid template memory"))?,
+        cpu_millis: u32::try_from(row.8)
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid template CPU"))?,
+        process_limit: u32::try_from(row.9).map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid template process limit",
+            )
+        })?,
+        supported_versions: serde_json::from_str(&row.10).map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid template versions",
+            )
+        })?,
+        is_builtin: row.11 != 0,
+    })
+}
+
+fn serialize_template_fields(
+    request: &TemplateRequest,
+) -> Result<(String, String, String), ApiError> {
+    Ok((
+        serde_json::to_string(&request.environment)
+            .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid template environment"))?,
+        serde_json::to_string(&request.ports)
+            .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid template ports"))?,
+        serde_json::to_string(&request.supported_versions)
+            .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid supported versions"))?,
+    ))
+}
+
+fn validate_template_request(request: &TemplateRequest) -> Result<(), ApiError> {
+    if request.name.trim().len() < 3
+        || request.name.trim().len() > 64
+        || request.description.len() > 512
+        || request.description.contains('\0')
+        || request.supported_versions.len() > 100
+        || request.supported_versions.iter().any(|version| {
+            version.trim().is_empty() || version.len() > 64 || version.chars().any(char::is_control)
+        })
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid template metadata",
+        ));
+    }
+    validate_server_request(&CreateServerRequest {
+        template_id: None,
+        node_id: Uuid::nil(),
+        name: request.name.clone(),
+        image: request.image.clone(),
+        memory_bytes: request.memory_bytes,
+        cpu_millis: request.cpu_millis,
+        process_limit: request.process_limit,
+        startup_command: request.startup_command.clone(),
+        environment: request.environment.clone(),
+        ports: request.ports.clone(),
+    })
 }
 
 async fn get_backup_schedule(
@@ -2529,6 +2826,25 @@ async fn create_server(
             "selected node is not online",
         ));
     }
+    if let Some(template_id) = request.template_id {
+        let template_exists =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM server_templates WHERE id = ?")
+                .bind(template_id.to_string())
+                .fetch_one(&state.pool)
+                .await
+                .map_err(|_| {
+                    ApiError(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "could not check server template",
+                    )
+                })?;
+        if template_exists != 1 {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "selected template does not exist",
+            ));
+        }
+    }
 
     let server_id = Uuid::new_v4();
     let command_id = Uuid::new_v4();
@@ -2556,7 +2872,7 @@ async fn create_server(
         )
     })?;
     sqlx::query(
-        "INSERT INTO servers (id, node_id, name, image, memory_bytes, cpu_millis, process_limit, startup_command, environment_json, ports_json, status, last_command_id, owner_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'installing', ?, ?)",
+        "INSERT INTO servers (id, node_id, name, image, memory_bytes, cpu_millis, process_limit, template_id, startup_command, environment_json, ports_json, status, last_command_id, owner_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'installing', ?, ?)",
     )
     .bind(server_id.to_string())
     .bind(request.node_id.to_string())
@@ -2565,6 +2881,7 @@ async fn create_server(
     .bind(request.memory_bytes as i64)
     .bind(i64::from(request.cpu_millis))
     .bind(i64::from(request.process_limit))
+    .bind(request.template_id.map(|id| id.to_string()))
     .bind(&request.startup_command)
     .bind(environment_json)
     .bind(ports_json)
@@ -2722,6 +3039,7 @@ async fn update_server_config(
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read server"))?
             .ok_or(ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     validate_server_request(&CreateServerRequest {
+        template_id: None,
         node_id: Uuid::parse_str(&row.0)
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "invalid server record"))?,
         name: row.1,

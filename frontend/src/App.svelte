@@ -17,7 +17,9 @@
     metrics: { cpu_percent: number; memory_bytes: number; network_rx_bytes: number; network_tx_bytes: number } | null;
     created_at: string;
   };
+  type ServerTemplate = { id: string; name: string; description: string; image: string; startup_command: string | null; environment: Record<string, string>; ports: Array<{ bind_address: string; host_port: number; container_port: number; protocol: 'tcp' | 'udp' }>; memory_bytes: number; cpu_millis: number; process_limit: number; supported_versions: string[]; is_builtin: boolean };
   type ServerDetail = ServerSummary & {
+    template_id: string | null;
     startup_command: string | null;
     environment: Record<string, string>;
     ports: Array<{ bind_address: string; host_port: number; container_port: number; protocol: 'tcp' | 'udp' }>;
@@ -51,6 +53,7 @@
   let connected = false;
   let nodes: NodeSummary[] = [];
   let servers: ServerSummary[] = [];
+  let serverTemplates: ServerTemplate[] = [];
   let users: UserSummary[] = [];
   let auditEvents: AuditEvent[] = [];
   let newUser = { username: '', password: '', role: 'operator' as UserSummary['role'] };
@@ -89,16 +92,14 @@
   let serverForm = {
     name: '',
     node_id: '',
+    template_id: 'd702fe75-6b17-4bbc-a289-12d41f9b2202',
     image: 'itzg/minecraft-server:latest',
     memory_mb: 1024,
     cpu_millis: 1000,
     process_limit: 256,
     startup_command: '',
-    env_key: '',
-    env_value: '',
-    host_port: 25565,
-    container_port: 25565,
-    protocol: 'tcp' as 'tcp' | 'udp'
+    environment_json: '{"EULA":"TRUE","VERSION":"LATEST"}',
+    ports_json: '[{"bind_address":"0.0.0.0","host_port":25565,"container_port":25565,"protocol":"tcp"}]'
   };
 
   $: selectedSummary = servers.find((server) => server.id === selectedServerId) ?? null;
@@ -166,12 +167,14 @@
     if (!connected) return false;
     loading = true;
     try {
-      const [nodeRows, serverRows] = await Promise.all([
+      const [nodeRows, serverRows, templateRows] = await Promise.all([
         adminFetch<NodeSummary[]>('/api/v1/nodes'),
-        adminFetch<ServerSummary[]>('/api/v1/servers')
+        adminFetch<ServerSummary[]>('/api/v1/servers'),
+        adminFetch<ServerTemplate[]>('/api/v1/templates')
       ]);
       nodes = nodeRows;
       servers = serverRows;
+      serverTemplates = templateRows;
       users = authRole === 'admin' ? await adminFetch<UserSummary[]>('/api/v1/users') : [];
       auditEvents = authRole === 'admin' ? await adminFetch<AuditEvent[]>('/api/v1/audit?limit=100') : [];
       if (!serverForm.node_id && nodes.length) serverForm.node_id = nodes[0].node_id;
@@ -214,13 +217,14 @@
       adminError = 'Daftarkan node terlebih dahulu.';
       return;
     }
-    const environment: Record<string, string> = {};
-    if (serverForm.env_key.trim()) environment[serverForm.env_key.trim()] = serverForm.env_value;
     try {
+      const environment = JSON.parse(serverForm.environment_json) as Record<string, string>;
+      const ports = JSON.parse(serverForm.ports_json) as ServerTemplate['ports'];
       const response = await adminFetch<{ server: ServerSummary; command_id: string }>('/api/v1/servers', {
         method: 'POST',
         body: JSON.stringify({
           node_id: serverForm.node_id,
+          template_id: serverForm.template_id || null,
           name: serverForm.name,
           image: serverForm.image,
           memory_bytes: Math.round(serverForm.memory_mb * 1024 * 1024),
@@ -228,12 +232,7 @@
           process_limit: Number(serverForm.process_limit),
           startup_command: serverForm.startup_command || null,
           environment,
-          ports: [{
-            bind_address: '0.0.0.0',
-            host_port: Number(serverForm.host_port),
-            container_port: Number(serverForm.container_port),
-            protocol: serverForm.protocol
-          }]
+          ports
         })
       });
       selectedServerId = response.server.id;
@@ -245,6 +244,19 @@
     } catch (error) {
       adminError = error instanceof Error ? error.message : 'Gagal membuat server.';
     }
+  }
+
+  function applyServerTemplate(templateId: string) {
+    serverForm.template_id = templateId;
+    const template = serverTemplates.find((item) => item.id === templateId);
+    if (!template) return;
+    serverForm.image = template.image;
+    serverForm.memory_mb = Math.round(template.memory_bytes / 1048576);
+    serverForm.cpu_millis = template.cpu_millis;
+    serverForm.process_limit = template.process_limit;
+    serverForm.startup_command = template.startup_command ?? '';
+    serverForm.environment_json = JSON.stringify(template.environment, null, 2);
+    serverForm.ports_json = JSON.stringify(template.ports, null, 2);
   }
 
   async function openServer(server: ServerSummary) {
@@ -760,16 +772,14 @@
       <form class="form-grid" on:submit={createServer}>
         <label>Server name<input required maxlength="128" bind:value={serverForm.name} placeholder="survival-01" /></label>
         <label>Online node<select required bind:value={serverForm.node_id}>{#each nodes.filter((node) => node.status === 'online') as node}<option value={node.node_id}>{node.name}</option>{/each}</select></label>
+        <label class="span-two">Server template<select bind:value={serverForm.template_id} on:change={() => applyServerTemplate(serverForm.template_id)}><option value="">Custom container</option>{#each serverTemplates as template}<option value={template.id}>{template.name}</option>{/each}</select>{#if serverTemplates.find((template) => template.id === serverForm.template_id)}<small>{serverTemplates.find((template) => template.id === serverForm.template_id)?.description}{#if serverTemplates.find((template) => template.id === serverForm.template_id)?.supported_versions.length} · Versions: {serverTemplates.find((template) => template.id === serverForm.template_id)?.supported_versions.join(', ')}{/if}</small>{/if}</label>
         <label class="span-two">Docker image<input required bind:value={serverForm.image} placeholder="registry/image:tag" /></label>
         <label>Memory (MB)<input type="number" min="64" max="1048576" required bind:value={serverForm.memory_mb} /></label>
         <label>CPU (millicores)<input type="number" min="100" max="64000" required bind:value={serverForm.cpu_millis} /></label>
         <label>Process limit<input type="number" min="1" max="65535" required bind:value={serverForm.process_limit} /></label>
         <label>Startup command<input bind:value={serverForm.startup_command} placeholder="Use image default" /></label>
-        <label>Environment key<input bind:value={serverForm.env_key} placeholder="SERVER_PORT" /></label>
-        <label>Environment value<input bind:value={serverForm.env_value} /></label>
-        <label>Host port<input type="number" min="1" max="65535" bind:value={serverForm.host_port} /></label>
-        <label>Container port<input type="number" min="1" max="65535" bind:value={serverForm.container_port} /></label>
-        <label>Protocol<select bind:value={serverForm.protocol}><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+        <label class="span-two">Environment variables (JSON)<textarea rows="4" required bind:value={serverForm.environment_json}></textarea></label>
+        <label class="span-two">Port mappings (JSON)<textarea rows="4" required bind:value={serverForm.ports_json}></textarea></label>
         <div class="span-two modal-actions"><button class="quiet-button bordered" type="button" on:click={() => (showCreateServer = false)}>Cancel</button><button class="primary-button" type="submit">Create and queue</button></div>
       </form>
     </section>
