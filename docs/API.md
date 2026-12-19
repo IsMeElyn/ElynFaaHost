@@ -8,6 +8,10 @@
 
 `GET /api/v1/auth/status` reports whether initial setup is required. `POST /api/v1/auth/setup` accepts `{"username":"admin","password":"at least 12 characters"}` and requires the bootstrap bearer token. It creates the first administrator once; later setup requests return `409`. Passwords are hashed with Argon2id. `POST /api/v1/auth/login` accepts username/password and sets a 12-hour opaque session cookie (`HttpOnly`, `Secure`, `SameSite=Strict`). `GET /api/v1/auth/me` reports the active session user, and `POST /api/v1/auth/logout` revokes the server-side session. Management routes use the session after setup; bootstrap access is accepted only before the first administrator exists.
 
+## User management
+
+Administrators can list and create accounts with `GET/POST /api/v1/users`. New-user JSON is `{"username":"operator1","password":"at least 12 characters","role":"operator|readonly|admin"}`. `POST /api/v1/users/{user_id}/password` changes a password and revokes all sessions for that user. `POST /api/v1/users/{user_id}/role` accepts `{"role":"admin|operator|readonly"}`. `POST /api/v1/users/{user_id}/disable` disables the user and revokes sessions. The last active administrator cannot be demoted or disabled. Read-only users can view node/server data and metrics; only operators and administrators can change server state or files; node credentials and user management are administrator-only.
+
 ## Node management
 
 Node administration routes require an administrator session after initial setup. Before an administrator exists, the bootstrap token supports initial provisioning. The bootstrap token must be at least 32 characters and is not a user identity or general panel API token.
@@ -51,4 +55,4 @@ Node heartbeats may include host CPU, memory, load average, and uptime metrics. 
 
 Node command delivery uses `GET /api/v1/nodes/{node_id}/commands` with the node bearer token. It leases at most one command for 60 seconds. `POST /api/v1/nodes/{node_id}/commands/{command_id}/result` reports `{"succeeded":true}` or `{"succeeded":false,"error":"..."}`; only the matching authenticated node can acknowledge it. The queued create payload is cleared after completion or revocation. `GET /api/v1/nodes/{node_id}/commands/{command_id}` returns command status to the bootstrap-token operator. Revoking a node fails its queued commands.
 
-New credentials are 256-bit random values shown only in the create/rotate response. The panel stores only their SHA-256 digests. Never log or commit returned tokens. The daemon requires HTTPS for remote panel URLs and permits HTTP only for loopback development. Additional user administration and role-specific RBAC, login throttling, audit logging, and OpenAPI generation remain future work; protect bootstrap setup behind TLS and network controls.
+New credentials are 256-bit random values shown only in the create/rotate response. The panel stores only their SHA-256 digests. Never log or commit returned tokens. The daemon requires HTTPS for remote panel URLs and permits HTTP only for loopback development. Login throttling, audit logging, API tokens, server ownership/subuser permissions, and OpenAPI generation remain future work; protect bootstrap setup behind TLS and network controls.

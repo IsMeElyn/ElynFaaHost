@@ -27,11 +27,13 @@
   type ServerFileEntry = { name: string; kind: string; size_bytes: number };
   type ServerMetricPoint = { sampled_at: string; cpu_percent: number; memory_bytes: number; network_rx_bytes: number; network_tx_bytes: number };
   type NodeMetricPoint = { sampled_at: string; cpu_percent: number; memory_total_bytes: number; memory_used_bytes: number; load_average: number[]; uptime_seconds: number };
-  type Page = 'overview' | 'servers' | 'nodes';
+  type UserSummary = { id: string; username: string; role: 'admin' | 'operator' | 'readonly'; disabled: boolean; created_at: string };
+  type Page = 'overview' | 'servers' | 'nodes' | 'users';
   const navItems: Array<{ id: Page; label: string; icon: string }> = [
     { id: 'overview', label: 'Overview', icon: '◫' },
     { id: 'servers', label: 'Servers', icon: '▣' },
-    { id: 'nodes', label: 'Nodes', icon: '⌘' }
+    { id: 'nodes', label: 'Nodes', icon: '⌘' },
+    { id: 'users', label: 'Users & Permissions', icon: '♙' }
   ];
 
   let health: HealthResponse | null = null;
@@ -41,9 +43,12 @@
   let authPassword = '';
   let setupRequired = false;
   let authUsernameDisplay = '';
+  let authRole = '';
   let connected = false;
   let nodes: NodeSummary[] = [];
   let servers: ServerSummary[] = [];
+  let users: UserSummary[] = [];
+  let newUser = { username: '', password: '', role: 'operator' as UserSummary['role'] };
   let selectedServerId = '';
   let selectedServer: ServerDetail | null = null;
   let activePage: Page = 'overview';
@@ -130,10 +135,11 @@
         setupRequired = false;
         bootstrapToken = '';
       }
-      const login = await adminFetch<{ username: string }>('/api/v1/auth/login', {
+      const login = await adminFetch<{ username: string; role: string }>('/api/v1/auth/login', {
         method: 'POST', body: JSON.stringify({ username: authUsername, password: authPassword })
       });
       authUsernameDisplay = login.username;
+      authRole = login.role;
       authPassword = '';
       connected = true;
       if (!(await loadAdminData())) {
@@ -157,6 +163,7 @@
       ]);
       nodes = nodeRows;
       servers = serverRows;
+      users = authRole === 'admin' ? await adminFetch<UserSummary[]>('/api/v1/users') : [];
       if (!serverForm.node_id && nodes.length) serverForm.node_id = nodes[0].node_id;
       if (selectedServerId && servers.some((server) => server.id === selectedServerId)) {
         selectedServer = await adminFetch<ServerDetail>(`/api/v1/servers/${selectedServerId}`);
@@ -475,6 +482,42 @@
     }
   }
 
+  async function createPanelUser(event: SubmitEvent) {
+    event.preventDefault();
+    try {
+      await adminFetch('/api/v1/users', { method: 'POST', body: JSON.stringify(newUser) });
+      newUser = { username: '', password: '', role: 'operator' };
+      users = await adminFetch<UserSummary[]>('/api/v1/users');
+      adminNotice = 'User created.';
+    } catch (error) { adminError = error instanceof Error ? error.message : 'Could not create user.'; }
+  }
+
+  async function changePanelUserRole(userId: string, role: string) {
+    try {
+      await adminFetch(`/api/v1/users/${userId}/role`, { method: 'POST', body: JSON.stringify({ role }) });
+      users = await adminFetch<UserSummary[]>('/api/v1/users');
+      adminNotice = 'User role updated.';
+    } catch (error) { adminError = error instanceof Error ? error.message : 'Could not update role.'; }
+  }
+
+  async function resetPanelUserPassword(user: UserSummary) {
+    const password = window.prompt(`New password for ${user.username} (at least 12 characters)`);
+    if (!password) return;
+    try {
+      await adminFetch(`/api/v1/users/${user.id}/password`, { method: 'POST', body: JSON.stringify({ password }) });
+      adminNotice = `Password updated. Existing sessions for ${user.username} were revoked.`;
+    } catch (error) { adminError = error instanceof Error ? error.message : 'Could not update password.'; }
+  }
+
+  async function disablePanelUser(user: UserSummary) {
+    if (!window.confirm(`Disable ${user.username} and revoke all sessions?`)) return;
+    try {
+      await adminFetch(`/api/v1/users/${user.id}/disable`, { method: 'POST' });
+      users = await adminFetch<UserSummary[]>('/api/v1/users');
+      adminNotice = `${user.username} disabled.`;
+    } catch (error) { adminError = error instanceof Error ? error.message : 'Could not disable user.'; }
+  }
+
   function forgetAdminSession() {
     if (connected) void fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'same-origin' });
     bootstrapToken = '';
@@ -489,6 +532,8 @@
     newNodeCredential = null;
     authPassword = '';
     authUsernameDisplay = '';
+    authRole = '';
+    users = [];
     adminNotice = '';
     adminError = '';
   }
@@ -508,6 +553,7 @@
         if (response.ok) {
           const user = await response.json();
           authUsernameDisplay = user.username;
+          authRole = user.role;
           connected = true;
           await loadAdminData();
         }
@@ -524,7 +570,7 @@
 </script>
 
 <svelte:head>
-  <title>{activePage === 'overview' ? 'Overview' : activePage === 'servers' ? 'Servers' : 'Nodes'} · ElynFaaHost</title>
+  <title>{activePage === 'overview' ? 'Overview' : activePage === 'servers' ? 'Servers' : activePage === 'nodes' ? 'Nodes' : 'Users'} · ElynFaaHost</title>
 </svelte:head>
 
 <div class="layout">
@@ -532,7 +578,7 @@
     <a class="brand" href="/" aria-label="ElynFaaHost home"><span class="brand-mark">E</span><span>ElynFaaHost</span></a>
     <div class="workspace"><span class="eyebrow">WORKSPACE</span><span class="workspace-name">Local panel</span><span class="online-dot"></span></div>
     <nav aria-label="Main navigation">
-      {#each navItems as item}
+      {#each navItems.filter((item) => item.id !== 'users' || authRole === 'admin') as item}
         <button class="nav-item" class:active={activePage === item.id} on:click={() => (activePage = item.id)}><span class="nav-icon">{item.icon}</span>{item.label}</button>
       {/each}
       <div class="nav-item muted-nav" title="Planned for later phases"><span class="nav-icon">·</span>Monitoring</div>
@@ -557,7 +603,7 @@
       {#if adminNotice}<div class="notice" role="status">{adminNotice}</div>{/if}
 
       {#if activePage === 'overview'}
-        <div class="page-heading"><div><div class="eyebrow">SYSTEM OVERVIEW</div><h1>Overview</h1><p class="subheading">Node and server operations</p></div><div class="heading-actions"><button class="primary-button" disabled={!connected} on:click={() => (showCreateServer = true)}>＋ Create server</button></div></div>
+        <div class="page-heading"><div><div class="eyebrow">SYSTEM OVERVIEW</div><h1>Overview</h1><p class="subheading">Node and server operations</p></div><div class="heading-actions"><button class="primary-button" disabled={!connected || authRole === 'readonly'} on:click={() => (showCreateServer = true)}>＋ Create server</button></div></div>
         <section class="stats" aria-label="Server summary">
           <article class="stat-card"><div class="stat-title">Total servers</div><strong>{connected ? servers.length : '—'}</strong><small>Registered in panel</small></article>
           <article class="stat-card"><div class="stat-title">Running</div><strong>{connected ? servers.filter((server) => server.status === 'running').length : '—'}</strong><small>Across all nodes</small></article>
@@ -569,7 +615,7 @@
         {:else if servers.length === 0}<article class="panel empty-state"><strong>No servers yet</strong><p>Register an online node, then create a server.</p></article>
         {:else}<section class="server-list panel">{#each servers.slice(0, 5) as server}<button class="server-row" on:click={() => openServer(server)}><span><strong>{server.name}</strong><small>{server.image}</small></span><span class="status-pill" class:running={server.status === 'running'}>{server.status}</span></button>{/each}</section>{/if}
       {:else if activePage === 'servers'}
-        <div class="page-heading"><div><div class="eyebrow">SERVER MANAGEMENT</div><h1>Servers</h1><p class="subheading">Create and control node workloads.</p></div><button class="primary-button" disabled={!connected || nodes.every((node) => node.status !== 'online')} on:click={() => (showCreateServer = true)}>＋ Create server</button></div>
+        <div class="page-heading"><div><div class="eyebrow">SERVER MANAGEMENT</div><h1>Servers</h1><p class="subheading">Create and control node workloads.</p></div><button class="primary-button" disabled={!connected || authRole === 'readonly' || nodes.every((node) => node.status !== 'online')} on:click={() => (showCreateServer = true)}>＋ Create server</button></div>
         {#if !connected}<article class="panel empty-state"><strong>Connect with the bootstrap token</strong><p>Authenticate to list servers and issue lifecycle commands.</p></article>
         {:else if servers.length === 0}<article class="panel empty-state"><strong>No servers yet</strong><p>Use Create server to provision a container on an online node.</p></article>
         {:else}
@@ -581,30 +627,36 @@
                 <dl><dt>Node</dt><dd>{nodes.find((node) => node.node_id === selectedServer?.node_id)?.name ?? selectedServer.node_id}</dd><dt>Image</dt><dd>{selectedServer.image}</dd><dt>Memory limit</dt><dd>{Math.round(selectedServer.memory_bytes / 1024 / 1024)} MB</dd><dt>CPU limit</dt><dd>{selectedServer.cpu_millis} millicores</dd><dt>Process limit</dt><dd>{selectedServer.process_limit}</dd><dt>Live CPU</dt><dd>{selectedServer.metrics ? `${selectedServer.metrics.cpu_percent.toFixed(1)}%` : 'Waiting for sample'}</dd><dt>Live RAM</dt><dd>{selectedServer.metrics ? `${Math.round(selectedServer.metrics.memory_bytes / 1024 / 1024)} MB` : 'Waiting for sample'}</dd><dt>Network</dt><dd>{selectedServer.metrics ? `RX ${selectedServer.metrics.network_rx_bytes} B · TX ${selectedServer.metrics.network_tx_bytes} B` : 'Waiting for sample'}</dd><dt>Startup</dt><dd>{selectedServer.startup_command ?? 'Image default'}</dd><dt>Ports</dt><dd>{selectedServer.ports.map((port) => `${port.host_port} → ${port.container_port}/${port.protocol}`).join(', ') || 'None'}</dd></dl>
                 <div class="metric-history"><div><strong>Resource history</strong><select aria-label="Metrics time range" bind:value={metricRange} on:change={() => loadMetricHistory(selectedServer?.id ?? '')}><option value="1m">1 minute</option><option value="5m">5 minutes</option><option value="1h">1 hour</option><option value="6h">6 hours</option><option value="24h">24 hours</option><option value="7d">7 days</option></select></div>{#if metricHistory.length > 1}<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="CPU and memory history"><polyline points={cpuPlot} /><polyline class="memory-line" points={memoryPlot} /></svg><small>CPU · {metricHistory.length} samples · {metricHistory[0].sampled_at} to {metricHistory[metricHistory.length - 1].sampled_at}</small>{:else}<small>Waiting for metric samples</small>{/if}</div>
                 {#if selectedServer.last_error}<div class="notice error">{selectedServer.last_error}</div>{/if}
-                <div class="power-actions"><button class="quiet-button bordered" disabled={!['offline', 'error'].includes(selectedServer.status)} on:click={editServerConfig}>Edit config</button><button class="primary-button" disabled={selectedServer.status !== 'offline' && selectedServer.status !== 'error'} on:click={() => powerServer('start')}>Start</button><button class="quiet-button bordered" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('restart')}>Restart</button><button class="quiet-button bordered" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('stop')}>Stop</button><button class="danger-button" disabled={selectedServer.status !== 'running'} on:click={() => powerServer('kill')}>Kill</button></div>
+                <div class="power-actions"><button class="quiet-button bordered" disabled={authRole === 'readonly' || !['offline', 'error'].includes(selectedServer.status)} on:click={editServerConfig}>Edit config</button><button class="primary-button" disabled={authRole === 'readonly' || (selectedServer.status !== 'offline' && selectedServer.status !== 'error')} on:click={() => powerServer('start')}>Start</button><button class="quiet-button bordered" disabled={authRole === 'readonly' || selectedServer.status !== 'running'} on:click={() => powerServer('restart')}>Restart</button><button class="quiet-button bordered" disabled={authRole === 'readonly' || selectedServer.status !== 'running'} on:click={() => powerServer('stop')}>Stop</button><button class="danger-button" disabled={authRole === 'readonly' || selectedServer.status !== 'running'} on:click={() => powerServer('kill')}>Kill</button></div>
               </article>
               <article class="panel console-panel">
                 <div class="panel-heading"><div><h3>Console</h3><p><i class="console-dot" class:connected={consoleState === 'connected'}></i>{consoleState}</p></div><div class="console-actions"><input aria-label="Search console" placeholder="Search output" bind:value={consoleSearch} /><button class="quiet-button bordered" on:click={() => (consolePaused = !consolePaused)}>{consolePaused ? 'Resume scroll' : 'Pause scroll'}</button><button class="quiet-button bordered" on:click={() => (consoleEntries = [])}>Clear</button><button class="quiet-button bordered" disabled={selectedServer?.status !== 'running'} on:click={() => connectConsole(selectedServer?.id ?? '')}>Reconnect</button></div></div>
                 <div class="console-output" bind:this={consoleElement} aria-live="off">{#each consoleEntries.filter((entry) => !consoleSearch || entry.line.toLowerCase().includes(consoleSearch.toLowerCase())) as entry}<div class:stderr={entry.stream === 'stderr'}><span>{entry.stream}</span>{entry.line}</div>{/each}{#if consoleEntries.length === 0}<p class="console-empty">Menunggu output dari node…</p>{/if}</div>
-                <form class="console-input" on:submit={sendConsoleCommand}><span>$</span><input bind:value={consoleCommand} disabled={selectedServer.status !== 'running'} maxlength="1024" placeholder="Send a command to the server console" aria-label="Console command" /><button class="primary-button" disabled={selectedServer.status !== 'running' || !consoleCommand.trim()}>Send</button></form>
+                <form class="console-input" on:submit={sendConsoleCommand}><span>$</span><input bind:value={consoleCommand} disabled={authRole === 'readonly' || selectedServer.status !== 'running'} maxlength="1024" placeholder="Send a command to the server console" aria-label="Console command" /><button class="primary-button" disabled={authRole === 'readonly' || selectedServer.status !== 'running' || !consoleCommand.trim()}>Send</button></form>
               </article>
               <article class="panel file-panel">
-                <div class="panel-heading"><div><h3>Files</h3><p>Server data directory · files and tar archives up to 1 MiB</p></div><div class="file-toolbar"><input aria-label="Directory path" placeholder="/" bind:value={filePath} /><button class="quiet-button bordered" disabled={filesBusy} on:click={() => listServerFiles()}>Load</button><button class="quiet-button bordered" disabled={filesBusy || !filePath} on:click={() => listServerFiles(filePath.split('/').slice(0, -1).join('/'))}>Up</button><button class="quiet-button bordered" disabled={filesBusy} on:click={createServerDirectory}>New directory</button><button class="quiet-button bordered" disabled={filesBusy} on:click={archiveCurrentDirectory}>Create tar</button><label class="quiet-button bordered">Upload<input type="file" hidden disabled={filesBusy} on:change={uploadServerFile} /></label></div></div>
+                <div class="panel-heading"><div><h3>Files</h3><p>Server data directory · files and tar archives up to 1 MiB</p></div><div class="file-toolbar"><input aria-label="Directory path" placeholder="/" bind:value={filePath} /><button class="quiet-button bordered" disabled={filesBusy} on:click={() => listServerFiles()}>Load</button><button class="quiet-button bordered" disabled={filesBusy || !filePath} on:click={() => listServerFiles(filePath.split('/').slice(0, -1).join('/'))}>Up</button><button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={createServerDirectory}>New directory</button><button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={archiveCurrentDirectory}>Create tar</button><label class="quiet-button bordered">Upload<input type="file" hidden disabled={filesBusy || authRole === 'readonly'} on:change={uploadServerFile} /></label></div></div>
                 <div class="file-browser">
-                  <div class="file-entries">{#if fileEntries.length === 0}<p class="console-empty">Load a directory to browse server files.</p>{/if}{#each fileEntries as entry}<div class="file-entry"><button class="file-entry-open" disabled={filesBusy || (entry.kind !== 'file' && entry.kind !== 'directory')} on:click={() => openServerFile(entry)}><span>{entry.kind === 'directory' ? '▸' : entry.kind === 'file' ? '·' : '×'} {entry.name}</span><small>{entry.kind === 'file' ? `${entry.size_bytes} bytes` : entry.kind}</small></button>{#if entry.kind === 'file'}<button class="quiet-button bordered" disabled={filesBusy} on:click={() => downloadServerFile(entry)}>Download</button><button class="quiet-button bordered" disabled={filesBusy} on:click={() => transferServerEntry('copy', entry)}>Copy</button>{#if entry.name.toLowerCase().endsWith('.tar')}<button class="quiet-button bordered" disabled={filesBusy} on:click={() => extractServerArchive(entry)}>Extract</button>{/if}{/if}{#if entry.kind === 'file' || entry.kind === 'directory'}<button class="quiet-button bordered" disabled={filesBusy} on:click={() => transferServerEntry('rename', entry)}>Rename</button><button class="quiet-button bordered" disabled={filesBusy} on:click={() => transferServerEntry('move', entry)}>Move</button>{/if}<button class="danger-button" disabled={filesBusy || entry.kind === 'other'} on:click={() => deleteServerEntry(entry)}>Delete</button></div>{/each}</div>
-                  {#if openedFile}<div class="file-editor"><div class="file-editor-heading"><code>{openedFile}</code><button class="primary-button" disabled={filesBusy} on:click={saveServerFile}>{filesBusy ? 'Working…' : 'Save'}</button></div><textarea aria-label="File contents" bind:value={fileContent} rows="14" spellcheck="false"></textarea></div>{/if}
+                  <div class="file-entries">{#if fileEntries.length === 0}<p class="console-empty">Load a directory to browse server files.</p>{/if}{#each fileEntries as entry}<div class="file-entry"><button class="file-entry-open" disabled={filesBusy || (entry.kind !== 'file' && entry.kind !== 'directory')} on:click={() => openServerFile(entry)}><span>{entry.kind === 'directory' ? '▸' : entry.kind === 'file' ? '·' : '×'} {entry.name}</span><small>{entry.kind === 'file' ? `${entry.size_bytes} bytes` : entry.kind}</small></button>{#if entry.kind === 'file'}<button class="quiet-button bordered" disabled={filesBusy} on:click={() => downloadServerFile(entry)}>Download</button><button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={() => transferServerEntry('copy', entry)}>Copy</button>{#if entry.name.toLowerCase().endsWith('.tar')}<button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={() => extractServerArchive(entry)}>Extract</button>{/if}{/if}{#if entry.kind === 'file' || entry.kind === 'directory'}<button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={() => transferServerEntry('rename', entry)}>Rename</button><button class="quiet-button bordered" disabled={filesBusy || authRole === 'readonly'} on:click={() => transferServerEntry('move', entry)}>Move</button>{/if}<button class="danger-button" disabled={filesBusy || entry.kind === 'other'} on:click={() => deleteServerEntry(entry)}>Delete</button></div>{/each}</div>
+                  {#if openedFile}<div class="file-editor"><div class="file-editor-heading"><code>{openedFile}</code><button class="primary-button" disabled={filesBusy || authRole === 'readonly'} on:click={saveServerFile}>{filesBusy ? 'Working…' : 'Save'}</button></div><textarea aria-label="File contents" bind:value={fileContent} rows="14" spellcheck="false"></textarea></div>{/if}
                 </div>
               </article>
             {/if}
           </section>
         {/if}
-      {:else}
-        <div class="page-heading"><div><div class="eyebrow">INFRASTRUCTURE</div><h1>Nodes</h1><p class="subheading">Provision and check connected node daemons.</p></div><button class="primary-button" disabled={!connected} on:click={() => (showRegisterNode = true)}>＋ Register node</button></div>
+      {:else if activePage === 'nodes'}
+        <div class="page-heading"><div><div class="eyebrow">INFRASTRUCTURE</div><h1>Nodes</h1><p class="subheading">Provision and check connected node daemons.</p></div><button class="primary-button" disabled={!connected || authRole !== 'admin'} on:click={() => (showRegisterNode = true)}>＋ Register node</button></div>
         {#if !connected}<article class="panel empty-state"><strong>Connect with the bootstrap token</strong><p>Admin access is required to provision nodes.</p></article>
         {:else if nodes.length === 0}<article class="panel empty-state"><strong>No nodes registered</strong><p>Register a node and configure its one-time credential on the daemon.</p></article>
         {:else}<section class="panel server-list">{#each nodes as node}<button class="server-row" class:selected={selectedNodeId === node.node_id} on:click={() => loadNodeMetricHistory(node.node_id)}><span><strong>{node.name}</strong><small>{node.node_id}{node.last_seen_at ? ` · seen ${node.last_seen_at}` : ''}{node.metrics ? ` · CPU ${node.metrics.cpu_percent.toFixed(0)}% · RAM ${Math.round(node.metrics.memory_used_bytes / 1048576)} / ${Math.round(node.metrics.memory_total_bytes / 1048576)} MB · load ${node.metrics.load_average[0].toFixed(2)}` : ''}</small></span><span class="status-pill" class:running={node.status === 'online'}>{node.status}</span></button>{/each}</section>{/if}
         {#if selectedNodeId && activePage === 'nodes'}<article class="panel metric-history"><div><strong>Node resource history</strong><select aria-label="Node metrics range" bind:value={metricRange} on:change={() => loadNodeMetricHistory(selectedNodeId, metricRange)}><option value="1m">1 minute</option><option value="5m">5 minutes</option><option value="1h">1 hour</option><option value="6h">6 hours</option><option value="24h">24 hours</option><option value="7d">7 days</option></select></div>{#if nodeMetricHistory.length > 1}<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="Node CPU and memory history"><polyline points={nodeCpuPlot} /><polyline class="memory-line" points={nodeMemoryPlot} /></svg><small>{nodeMetricHistory.length} samples · {nodeMetricHistory[0].sampled_at} to {nodeMetricHistory[nodeMetricHistory.length - 1].sampled_at}</small>{:else}<small>Waiting for metric samples</small>{/if}</article>{/if}
         {#if newNodeCredential}<article class="panel credential-panel"><div><h3>Node token · shown once</h3><p>Set ELYNS_NODE_ID and ELYNS_NODE_TOKEN on the node daemon.</p></div><label>Node ID<input readonly value={newNodeCredential.node_id} /></label><label>Token<input readonly value={newNodeCredential.token} /></label><button class="quiet-button" on:click={() => (newNodeCredential = null)}>Dismiss</button></article>{/if}
+      {:else}
+        <div class="page-heading"><div><div class="eyebrow">ACCESS CONTROL</div><h1>Users & Permissions</h1><p class="subheading">Manage panel accounts, roles, and active sessions.</p></div></div>
+        {#if authRole !== 'admin'}<article class="panel empty-state"><strong>Administrator role required</strong></article>{:else}
+          <form class="panel user-create-form" on:submit={createPanelUser}><label>Username<input bind:value={newUser.username} required minlength="3" maxlength="64" autocomplete="off" /></label><label>Temporary password<input type="password" bind:value={newUser.password} required minlength="12" autocomplete="new-password" /></label><label>Role<select bind:value={newUser.role}><option value="operator">Operator</option><option value="readonly">Read only</option><option value="admin">Administrator</option></select></label><button class="primary-button">Create user</button></form>
+          <section class="panel user-list">{#each users as user}<div class="user-row"><span><strong>{user.username}</strong><small>{user.disabled ? 'Disabled' : `Created ${user.created_at}`}</small></span><select aria-label={`Role for ${user.username}`} value={user.role} disabled={user.disabled} on:change={(event) => changePanelUserRole(user.id, event.currentTarget.value)}><option value="admin">Administrator</option><option value="operator">Operator</option><option value="readonly">Read only</option></select><button class="quiet-button bordered" disabled={user.disabled} on:click={() => resetPanelUserPassword(user)}>Reset password</button><button class="danger-button" disabled={user.disabled || user.username === authUsernameDisplay} on:click={() => disablePanelUser(user)}>{user.disabled ? 'Disabled' : 'Disable'}</button></div>{/each}</section>
+        {/if}
       {/if}
       <footer>ELY N FAA HOST <span>·</span> PHASE 3 PREVIEW</footer>
     </div>

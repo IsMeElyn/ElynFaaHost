@@ -150,6 +150,32 @@ struct AuthStatus {
 }
 
 #[derive(Deserialize)]
+struct CreateUserRequest {
+    username: String,
+    password: String,
+    role: String,
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordRequest {
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct ChangeRoleRequest {
+    role: String,
+}
+
+#[derive(Serialize)]
+struct UserSummary {
+    id: String,
+    username: String,
+    role: String,
+    disabled: bool,
+    created_at: String,
+}
+
+#[derive(Deserialize)]
 struct HeartbeatRequest {
     protocol_version: u16,
     #[serde(default)]
@@ -464,6 +490,13 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/me", get(current_user))
+        .route("/api/v1/users", get(list_users).post(create_user))
+        .route(
+            "/api/v1/users/:user_id/password",
+            post(change_user_password),
+        )
+        .route("/api/v1/users/:user_id/role", post(change_user_role))
+        .route("/api/v1/users/:user_id/disable", post(disable_user))
         .route("/api/v1/nodes", get(list_nodes).post(register_node))
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/:server_id", get(get_server))
@@ -638,8 +671,8 @@ async fn login(
             "invalid username or password",
         ));
     }
-    let row = sqlx::query_as::<_, (String, String, String, Option<String>)>(
-        "SELECT id, username, password_hash, disabled_at FROM users WHERE username = ? COLLATE NOCASE",
+    let row = sqlx::query_as::<_, (String, String, String, Option<String>, String)>(
+        "SELECT id, username, password_hash, disabled_at, role FROM users WHERE username = ? COLLATE NOCASE",
     ).bind(request.username.trim()).fetch_optional(&state.pool).await
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not read account"))?
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid username or password"))?;
@@ -671,7 +704,7 @@ async fn login(
         Json(AuthenticatedUser {
             id: row.0,
             username: row.1,
-            role: "admin".to_owned(),
+            role: row.4,
         }),
     ))
 }
@@ -681,6 +714,214 @@ async fn current_user(
     headers: HeaderMap,
 ) -> Result<Json<AuthenticatedUser>, ApiError> {
     Ok(Json(authenticated_user(&state.pool, &headers).await?))
+}
+
+async fn list_users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<UserSummary>>, ApiError> {
+    authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    let rows = sqlx::query_as::<_, (String, String, String, Option<String>, String)>("SELECT id, username, role, disabled_at, created_at FROM users ORDER BY username COLLATE NOCASE")
+        .fetch_all(&state.pool).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not list users"))?;
+    Ok(Json(
+        rows.into_iter()
+            .map(
+                |(id, username, role, disabled_at, created_at)| UserSummary {
+                    id,
+                    username,
+                    role,
+                    disabled: disabled_at.is_some(),
+                    created_at,
+                },
+            )
+            .collect(),
+    ))
+}
+
+async fn create_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateUserRequest>,
+) -> Result<(StatusCode, Json<UserSummary>), ApiError> {
+    authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    validate_username_password(&request.username, &request.password)?;
+    validate_role(&request.role)?;
+    let password_hash = hash_password(request.password).await?;
+    let id = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES (?, ?, ?, ?)")
+        .bind(&id)
+        .bind(request.username.trim())
+        .bind(password_hash)
+        .bind(&request.role)
+        .execute(&state.pool)
+        .await
+        .map_err(|_| ApiError(StatusCode::CONFLICT, "username is already in use"))?;
+    let (created_at,): (String,) = sqlx::query_as("SELECT created_at FROM users WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not read created user",
+            )
+        })?;
+    Ok((
+        StatusCode::CREATED,
+        Json(UserSummary {
+            id,
+            username: request.username.trim().to_owned(),
+            role: request.role,
+            disabled: false,
+            created_at,
+        }),
+    ))
+}
+
+async fn change_user_password(
+    State(state): State<AppState>,
+    Path(user_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<ChangePasswordRequest>,
+) -> Result<StatusCode, ApiError> {
+    authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    if !(12..=1024).contains(&request.password.len()) || request.password.contains('\0') {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "password must be 12-1024 bytes",
+        ));
+    }
+    let hash = hash_password(request.password).await?;
+    let mut transaction = state.pool.begin().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not update password",
+        )
+    })?;
+    let result =
+        sqlx::query("UPDATE users SET password_hash = ? WHERE id = ? AND disabled_at IS NULL")
+            .bind(hash)
+            .bind(&user_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not update password",
+                )
+            })?;
+    if result.rows_affected() != 1 {
+        return Err(ApiError(StatusCode::NOT_FOUND, "user not found"));
+    }
+    sqlx::query("DELETE FROM user_sessions WHERE user_id = ?")
+        .bind(&user_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not revoke user sessions",
+            )
+        })?;
+    transaction.commit().await.map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not update password",
+        )
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn change_user_role(
+    State(state): State<AppState>,
+    Path(user_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<ChangeRoleRequest>,
+) -> Result<StatusCode, ApiError> {
+    authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    validate_role(&request.role)?;
+    let result = sqlx::query("UPDATE users SET role = ? WHERE id = ? AND disabled_at IS NULL AND (? = 'admin' OR role != 'admin' OR EXISTS (SELECT 1 FROM users AS other WHERE other.role = 'admin' AND other.disabled_at IS NULL AND other.id != users.id))").bind(&request.role).bind(&user_id).bind(&request.role).execute(&state.pool).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not update user role"))?;
+    if result.rows_affected() != 1 {
+        let active = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM users WHERE id = ? AND disabled_at IS NULL",
+        )
+        .bind(&user_id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not check user"))?;
+        if active == 0 {
+            return Err(ApiError(StatusCode::NOT_FOUND, "user not found"));
+        }
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "cannot remove the last active administrator",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn disable_user(
+    State(state): State<AppState>,
+    Path(user_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let current = authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    if current.id == user_id {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "cannot disable the current administrator",
+        ));
+    }
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not disable user"))?;
+    let result = sqlx::query("UPDATE users SET disabled_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND disabled_at IS NULL AND (role != 'admin' OR EXISTS (SELECT 1 FROM users AS other WHERE other.role = 'admin' AND other.disabled_at IS NULL AND other.id != users.id))").bind(&user_id).execute(&mut *transaction).await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not disable user"))?;
+    if result.rows_affected() != 1 {
+        let active = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM users WHERE id = ? AND disabled_at IS NULL",
+        )
+        .bind(&user_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not check user"))?;
+        if active == 0 {
+            return Err(ApiError(StatusCode::NOT_FOUND, "user not found"));
+        }
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "cannot remove the last active administrator",
+        ));
+    }
+    sqlx::query("DELETE FROM user_sessions WHERE user_id = ?")
+        .bind(&user_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not revoke user sessions",
+            )
+        })?;
+    transaction
+        .commit()
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not disable user"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn validate_role(role: &str) -> Result<(), ApiError> {
+    if matches!(role, "admin" | "operator" | "readonly") {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "role must be admin, operator, or readonly",
+        ))
+    }
 }
 
 async fn logout(
@@ -860,7 +1101,7 @@ async fn send_console_input(
     headers: HeaderMap,
     Json(request): Json<ConsoleInputRequest>,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
-    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    authorize_writer(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let server_uuid = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let command = request.command.trim();
@@ -1110,7 +1351,7 @@ async fn queue_file_payload(
     payload: serde_json::Value,
     action: NodeCommandAction,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
-    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    authorize_writer(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let server_uuid = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let request: FileTransferRequest = serde_json::from_value(payload.clone())
@@ -1145,7 +1386,11 @@ async fn queue_file_operation(
     content_base64: Option<String>,
     action: NodeCommandAction,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
-    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    if matches!(action.as_str(), "file_list" | "file_read" | "file_download") {
+        authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    } else {
+        authorize_writer(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    }
     let server_uuid = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     if request.path.len() > 512
@@ -1362,7 +1607,7 @@ async fn register_node(
     headers: HeaderMap,
     Json(request): Json<CreateNodeRequest>,
 ) -> Result<(StatusCode, Json<NodeCredentialResponse>), ApiError> {
-    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let name = request.name.trim();
     if name.is_empty() || name.len() > 128 {
         return Err(ApiError(
@@ -1624,7 +1869,7 @@ async fn create_server(
     headers: HeaderMap,
     Json(request): Json<CreateServerRequest>,
 ) -> Result<(StatusCode, Json<CreatedServerResponse>), ApiError> {
-    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    authorize_writer(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     validate_server_request(&request)?;
     let online = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM nodes WHERE id = ? AND status = 'online' AND revoked_at IS NULL AND credential_hash IS NOT NULL",
@@ -1710,7 +1955,7 @@ async fn power_server(
     headers: HeaderMap,
     Json(request): Json<ServerPowerRequest>,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
-    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    authorize_writer(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let server_id = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let mut transaction = state.pool.begin().await.map_err(|_| {
@@ -1783,7 +2028,7 @@ async fn update_server_config(
     headers: HeaderMap,
     Json(request): Json<UpdateServerConfigRequest>,
 ) -> Result<(StatusCode, Json<CommandResponse>), ApiError> {
-    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    authorize_writer(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let server_id = Uuid::parse_str(&server_id)
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "server not found"))?;
     let row =
@@ -2331,7 +2576,7 @@ async fn rotate_node_credential(
     Path(node_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<NodeCredentialResponse>, ApiError> {
-    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let node_id =
         Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
     let node = sqlx::query_as::<_, (String, Option<Vec<u8>>, Option<String>)>(
@@ -2388,7 +2633,7 @@ async fn revoke_node_credential(
     Path(node_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    authorize_admin(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
     let node_id =
         Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
     let result = sqlx::query(
@@ -2437,10 +2682,9 @@ async fn authorize_operator(
     pool: &SqlitePool,
     headers: &HeaderMap,
     bootstrap_token: Option<&str>,
-) -> Result<(), ApiError> {
+) -> Result<AuthenticatedUser, ApiError> {
     if session_cookie(headers).is_some() {
-        authenticated_user(pool, headers).await?;
-        return Ok(());
+        return authenticated_user(pool, headers).await;
     }
     let has_valid_bootstrap =
         bootstrap_token
@@ -2459,7 +2703,11 @@ async fn authorize_operator(
                 )
             })?;
         if user_count == 0 {
-            return Ok(());
+            return Ok(AuthenticatedUser {
+                id: "bootstrap".to_owned(),
+                username: "bootstrap".to_owned(),
+                role: "admin".to_owned(),
+            });
         }
     }
     if bootstrap_token.is_none() {
@@ -2472,6 +2720,33 @@ async fn authorize_operator(
         StatusCode::UNAUTHORIZED,
         "authentication required",
     ))
+}
+
+async fn authorize_admin(
+    pool: &SqlitePool,
+    headers: &HeaderMap,
+    bootstrap_token: Option<&str>,
+) -> Result<AuthenticatedUser, ApiError> {
+    let user = authorize_operator(pool, headers, bootstrap_token).await?;
+    if user.role != "admin" {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "administrator role required",
+        ));
+    }
+    Ok(user)
+}
+
+async fn authorize_writer(
+    pool: &SqlitePool,
+    headers: &HeaderMap,
+    bootstrap_token: Option<&str>,
+) -> Result<AuthenticatedUser, ApiError> {
+    let user = authorize_operator(pool, headers, bootstrap_token).await?;
+    if user.role == "readonly" {
+        return Err(ApiError(StatusCode::FORBIDDEN, "operator role required"));
+    }
+    Ok(user)
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -2630,6 +2905,133 @@ mod tests {
                 .unwrap()
                 .status(),
             StatusCode::OK
+        );
+        let mut admin_me = request("GET", "/api/v1/auth/me", None, None);
+        admin_me
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+        let admin_id = response_json(app.clone().oneshot(admin_me).await.unwrap()).await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut demote_last_admin = request(
+            "POST",
+            &format!("/api/v1/users/{admin_id}/role"),
+            None,
+            Some(r#"{"role":"operator"}"#),
+        );
+        demote_last_admin
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+        assert_eq!(
+            app.clone()
+                .oneshot(demote_last_admin)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let mut create_viewer = request(
+            "POST",
+            "/api/v1/users",
+            None,
+            Some(r#"{"username":"viewer","password":"viewer-password-123","role":"readonly"}"#),
+        );
+        create_viewer
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+        assert_eq!(
+            app.clone().oneshot(create_viewer).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+        let viewer_login = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/api/v1/auth/login",
+                None,
+                Some(r#"{"username":"viewer","password":"viewer-password-123"}"#),
+            ))
+            .await
+            .unwrap();
+        let viewer_cookie = viewer_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert_eq!(response_json(viewer_login).await["role"], "readonly");
+        let mut viewer_users = request("GET", "/api/v1/users", None, None);
+        viewer_users.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&viewer_cookie).unwrap(),
+        );
+        assert_eq!(
+            app.clone().oneshot(viewer_users).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let mut viewer_read = request("GET", "/api/v1/nodes", None, None);
+        viewer_read.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&viewer_cookie).unwrap(),
+        );
+        assert_eq!(
+            app.clone().oneshot(viewer_read).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let mut viewer_write = request(
+            "POST",
+            "/api/v1/servers/not-a-uuid/power",
+            None,
+            Some(r#"{"action":"start"}"#),
+        );
+        viewer_write.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&viewer_cookie).unwrap(),
+        );
+        assert_eq!(
+            app.clone().oneshot(viewer_write).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let mut list_users = request("GET", "/api/v1/users", None, None);
+        list_users
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+        let users = response_json(app.clone().oneshot(list_users).await.unwrap()).await;
+        let viewer_id = users
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|user| user["username"] == "viewer")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut disable_viewer = request(
+            "POST",
+            &format!("/api/v1/users/{viewer_id}/disable"),
+            None,
+            None,
+        );
+        disable_viewer
+            .headers_mut()
+            .insert(header::COOKIE, HeaderValue::from_str(&session).unwrap());
+        assert_eq!(
+            app.clone().oneshot(disable_viewer).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        let mut viewer_revoked = request("GET", "/api/v1/nodes", None, None);
+        viewer_revoked.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&viewer_cookie).unwrap(),
+        );
+        assert_eq!(
+            app.clone().oneshot(viewer_revoked).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
         );
         let mut me_request = request("GET", "/api/v1/auth/me", None, None);
         me_request
