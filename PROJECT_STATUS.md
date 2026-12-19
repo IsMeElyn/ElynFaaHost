@@ -61,7 +61,8 @@
 - Server deletion/reinstall and customer accounts/ownership are not implemented yet.
 - Docker Engine create/start/stop/restart/kill has not been exercised against a live Engine in this environment.
 - Docker Engine reconfiguration has not been exercised against a live Engine. If recreation fails after removing the old container, the persistent server directory remains, and the panel marks the server `error` for recovery.
+- Manual server backups are stored on the same node as server data and inherit the 1 MiB/500-entry TAR limits; off-node backup storage and larger streaming archives remain future work.
 
 ## Next task
 
-Begin Phase 6 with persistent backup creation/list/delete and restore workflows. Later backlog: scoped API tokens, configurable audit retention, server deletion/reinstall, scheduler, eggs/templates, network allocations, and database provisioning. Verify Docker-backed metrics and console against a configured Engine when available.
+Manual server backup creation/list/download/delete and restore through the Files view are implemented. Continue Phase 6 with off-node/streaming backup support, scheduler, eggs/templates, network allocations, and database provisioning. Later security backlog: scoped API tokens and configurable audit retention. Server deletion/reinstall also remains outstanding. Verify Docker-backed metrics and console against a configured Engine when available.

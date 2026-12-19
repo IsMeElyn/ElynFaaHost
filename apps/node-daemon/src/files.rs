@@ -240,6 +240,9 @@ impl ServerFiles {
                 return Err(FileError::TooManyEntries);
             }
             let entry = entry.map_err(map_io)?;
+            if archive_path.as_os_str().is_empty() && entry.file_name() == ".elyn_backups" {
+                continue;
+            }
             let file_type = entry.file_type().map_err(map_io)?;
             if file_type.is_symlink() || (!file_type.is_file() && !file_type.is_dir()) {
                 return Err(FileError::NotRegularFile);
