@@ -3,6 +3,7 @@
 
   type HealthResponse = { status: 'ok' | 'degraded'; database: 'ok' | 'error' };
   type NodeSummary = { node_id: string; name: string; status: string; last_seen_at: string | null; metrics: { cpu_percent: number; memory_total_bytes: number; memory_used_bytes: number; load_average: number[]; uptime_seconds: number } | null };
+  type NodeAllocation = { id: string; bind_address: string; host_port: number; protocol: 'tcp' | 'udp'; server_id: string; server_name: string };
   type ServerSummary = {
     id: string;
     node_id: string;
@@ -78,6 +79,7 @@
   let metricRange = '1h';
   let metricHistory: ServerMetricPoint[] = [];
   let nodeMetricHistory: NodeMetricPoint[] = [];
+  let nodeAllocations: NodeAllocation[] = [];
   let selectedNodeId = '';
   let consoleElement: HTMLDivElement;
   let showEditConfig = false;
@@ -302,7 +304,12 @@
   async function loadNodeMetricHistory(nodeId: string, range = metricRange) {
     selectedNodeId = nodeId;
     try {
-      nodeMetricHistory = await adminFetch<NodeMetricPoint[]>(`/api/v1/nodes/${nodeId}/metrics?range=${range}`);
+      const [metrics, allocations] = await Promise.all([
+        adminFetch<NodeMetricPoint[]>(`/api/v1/nodes/${nodeId}/metrics?range=${range}`),
+        adminFetch<NodeAllocation[]>(`/api/v1/nodes/${nodeId}/allocations`)
+      ]);
+      nodeMetricHistory = metrics;
+      nodeAllocations = allocations;
     } catch (error) {
       adminError = error instanceof Error ? error.message : 'Gagal membaca histori metrik node.';
     }
@@ -593,6 +600,7 @@
     connected = false;
     nodes = [];
     servers = [];
+    nodeAllocations = [];
     selectedServer = null;
     backupSchedule = null;
     consoleSocket?.close();
@@ -726,6 +734,7 @@
         {:else if nodes.length === 0}<article class="panel empty-state"><strong>No nodes registered</strong><p>Register a node and configure its one-time credential on the daemon.</p></article>
         {:else}<section class="panel server-list">{#each nodes as node}<button class="server-row" class:selected={selectedNodeId === node.node_id} on:click={() => loadNodeMetricHistory(node.node_id)}><span><strong>{node.name}</strong><small>{node.node_id}{node.last_seen_at ? ` · seen ${node.last_seen_at}` : ''}{node.metrics ? ` · CPU ${node.metrics.cpu_percent.toFixed(0)}% · RAM ${Math.round(node.metrics.memory_used_bytes / 1048576)} / ${Math.round(node.metrics.memory_total_bytes / 1048576)} MB · load ${node.metrics.load_average[0].toFixed(2)}` : ''}</small></span><span class="status-pill" class:running={node.status === 'online'}>{node.status}</span></button>{/each}</section>{/if}
         {#if selectedNodeId && activePage === 'nodes'}<article class="panel metric-history"><div><strong>Node resource history</strong><select aria-label="Node metrics range" bind:value={metricRange} on:change={() => loadNodeMetricHistory(selectedNodeId, metricRange)}><option value="1m">1 minute</option><option value="5m">5 minutes</option><option value="1h">1 hour</option><option value="6h">6 hours</option><option value="24h">24 hours</option><option value="7d">7 days</option></select></div>{#if nodeMetricHistory.length > 1}<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="Node CPU and memory history"><polyline points={nodeCpuPlot} /><polyline class="memory-line" points={nodeMemoryPlot} /></svg><small>{nodeMetricHistory.length} samples · {nodeMetricHistory[0].sampled_at} to {nodeMetricHistory[nodeMetricHistory.length - 1].sampled_at}</small>{:else}<small>Waiting for metric samples</small>{/if}</article>{/if}
+        {#if selectedNodeId && activePage === 'nodes'}<article class="panel allocation-panel"><div class="panel-heading"><div><h3>Network allocations</h3><p>Host ports reserved by servers on this node.</p></div></div>{#if nodeAllocations.length === 0}<p class="subheading">No host ports allocated.</p>{:else}<div class="allocation-list">{#each nodeAllocations as allocation}<div><span>{allocation.bind_address}:{allocation.host_port}/{allocation.protocol}</span><small>{allocation.server_name} · {allocation.server_id}</small></div>{/each}</div>{/if}</article>{/if}
         {#if newNodeCredential}<article class="panel credential-panel"><div><h3>Node token · shown once</h3><p>Set ELYNS_NODE_ID and ELYNS_NODE_TOKEN on the node daemon.</p></div><label>Node ID<input readonly value={newNodeCredential.node_id} /></label><label>Token<input readonly value={newNodeCredential.token} /></label><button class="quiet-button" on:click={() => (newNodeCredential = null)}>Dismiss</button></article>{/if}
       {:else if activePage === 'users'}
         <div class="page-heading"><div><div class="eyebrow">ACCESS CONTROL</div><h1>Users & Permissions</h1><p class="subheading">Manage panel accounts, roles, and active sessions.</p></div></div>

@@ -62,7 +62,8 @@
 - Docker Engine create/start/stop/restart/kill has not been exercised against a live Engine in this environment.
 - Docker Engine reconfiguration has not been exercised against a live Engine. If recreation fails after removing the old container, the persistent server directory remains, and the panel marks the server `error` for recovery.
 - Backup storage defaults to the same node; configure `ELYNS_BACKUP_ROOT` to use a mounted separate or off-node volume. Backups are limited to 100 GiB and 100,000 entries.
+- Per-node TCP/UDP port allocations are recorded and checked for conflicting host bindings during server create and offline reconfiguration; the Nodes view lists active reservations.
 
 ## Next task
 
-Manual and scheduled streaming server backup creation, listing, deletion, restore, and configurable retention are implemented. Schedules are persistent, wait for an online node and offline server, and can retain 1–100 snapshots; manual backups honor a configured retention count. Continue Phase 6 with eggs/templates, network allocations, and database provisioning. Later security backlog: scoped API tokens and configurable audit retention. Server deletion/reinstall also remains outstanding. Verify Docker-backed metrics and console against a configured Engine when available.
+Manual and scheduled streaming server backup creation, listing, deletion, restore, and configurable retention are implemented. Schedules are persistent, wait for an online node and offline server, and can retain 1–100 snapshots; manual backups honor a configured retention count. Per-node network allocation tracking and port conflict validation are implemented. Continue Phase 6 with templates, database provisioning, scoped API tokens, configurable audit retention, and server deletion/reinstall. Verify Docker-backed behavior against a configured Engine when available.

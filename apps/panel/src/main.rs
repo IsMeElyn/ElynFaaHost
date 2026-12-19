@@ -15,7 +15,7 @@ use axum::{
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{sqlite::SqlitePoolOptions, SqlitePool};
+use sqlx::{sqlite::SqlitePoolOptions, Sqlite, SqlitePool, Transaction};
 use std::{
     collections::HashMap,
     env,
@@ -432,6 +432,16 @@ struct ServerDetail {
 }
 
 #[derive(Serialize)]
+struct NetworkAllocationResponse {
+    id: String,
+    bind_address: String,
+    host_port: u16,
+    protocol: String,
+    server_id: Uuid,
+    server_name: String,
+}
+
+#[derive(Serialize)]
 struct CreatedServerResponse {
     server: ServerSummary,
     command_id: Uuid,
@@ -551,6 +561,10 @@ fn build_router(state: AppState) -> Router {
             post(grant_server_permission).delete(revoke_server_permission),
         )
         .route("/api/v1/nodes", get(list_nodes).post(register_node))
+        .route(
+            "/api/v1/nodes/:node_id/allocations",
+            get(list_node_allocations),
+        )
         .route("/api/v1/servers", get(list_servers).post(create_server))
         .route("/api/v1/servers/:server_id", get(get_server))
         .route(
@@ -2070,6 +2084,47 @@ async fn list_nodes(
     Ok(Json(nodes))
 }
 
+async fn list_node_allocations(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<NetworkAllocationResponse>>, ApiError> {
+    authorize_operator(&state.pool, &headers, state.bootstrap_token.as_deref()).await?;
+    let node_uuid =
+        Uuid::parse_str(&node_id).map_err(|_| ApiError(StatusCode::NOT_FOUND, "node not found"))?;
+    let exists = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM nodes WHERE id = ?")
+        .bind(node_uuid.to_string())
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not check node"))?;
+    if exists != 1 {
+        return Err(ApiError(StatusCode::NOT_FOUND, "node not found"));
+    }
+    let rows = sqlx::query_as::<_, (String, String, i64, String, String, String)>(
+        "SELECT allocations.id, allocations.bind_address, allocations.host_port, allocations.protocol, servers.id, servers.name FROM network_allocations allocations JOIN servers ON servers.id = allocations.server_id WHERE allocations.node_id = ? ORDER BY allocations.bind_address, allocations.host_port, allocations.protocol",
+    )
+    .bind(node_uuid.to_string())
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not list network allocations"))?;
+    let allocations = rows
+        .into_iter()
+        .filter_map(
+            |(id, bind_address, host_port, protocol, server_id, server_name)| {
+                Some(NetworkAllocationResponse {
+                    id,
+                    bind_address,
+                    host_port: u16::try_from(host_port).ok()?,
+                    protocol,
+                    server_id: Uuid::parse_str(&server_id).ok()?,
+                    server_name,
+                })
+            },
+        )
+        .collect();
+    Ok(Json(allocations))
+}
+
 type ServerSummaryRow = (
     String,
     String,
@@ -2518,6 +2573,13 @@ async fn create_server(
     .execute(&mut *transaction)
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not create server record"))?;
+    reserve_server_allocations(
+        &mut transaction,
+        &request.node_id.to_string(),
+        &server_id.to_string(),
+        &spec.ports,
+    )
+    .await?;
     sqlx::query("INSERT INTO node_commands (id, node_id, server_id, action, payload) VALUES (?, ?, ?, 'create', ?)")
         .bind(command_id.to_string())
         .bind(request.node_id.to_string())
@@ -2677,6 +2739,16 @@ async fn update_server_config(
             "could not start configuration transaction",
         )
     })?;
+    sqlx::query("UPDATE nodes SET status = status WHERE id = ?")
+        .bind(&row.0)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not lock node allocation state",
+            )
+        })?;
     let node_online = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM nodes WHERE id = ? AND status = 'online' AND revoked_at IS NULL",
     )
@@ -2703,6 +2775,23 @@ async fn update_server_config(
             "server must be offline before configuration changes",
         ));
     }
+    sqlx::query("DELETE FROM network_allocations WHERE server_id = ?")
+        .bind(server_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not release previous port allocations",
+            )
+        })?;
+    reserve_server_allocations(
+        &mut transaction,
+        &row.0,
+        &server_id.to_string(),
+        &request.ports,
+    )
+    .await?;
     let spec = CreateContainerSpec {
         id: server_id,
         image: request.image.clone(),
@@ -2839,17 +2928,92 @@ fn validate_server_request(request: &CreateServerRequest) -> Result<(), ApiError
     if request.ports.len() > 128 {
         return Err(ApiError(StatusCode::BAD_REQUEST, "too many port mappings"));
     }
-    let mut bindings = std::collections::HashSet::new();
-    for port in &request.ports {
+    for (index, port) in request.ports.iter().enumerate() {
         if port.host_port == 0
             || port.container_port == 0
-            || !bindings.insert((port.bind_address, port.host_port, port.protocol as u8))
+            || request.ports[..index]
+                .iter()
+                .any(|existing| port_bindings_conflict(existing, port))
         {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
                 "invalid or duplicate port mapping",
             ));
         }
+    }
+    Ok(())
+}
+
+fn port_bindings_conflict(left: &CreatePortMapping, right: &CreatePortMapping) -> bool {
+    left.host_port == right.host_port
+        && left.protocol as u8 == right.protocol as u8
+        && (left.bind_address == right.bind_address
+            || left.bind_address.is_unspecified()
+            || right.bind_address.is_unspecified())
+}
+
+fn protocol_name(protocol: CreateProtocol) -> &'static str {
+    match protocol {
+        CreateProtocol::Tcp => "tcp",
+        CreateProtocol::Udp => "udp",
+    }
+}
+
+async fn reserve_server_allocations(
+    transaction: &mut Transaction<'_, Sqlite>,
+    node_id: &str,
+    server_id: &str,
+    ports: &[CreatePortMapping],
+) -> Result<(), ApiError> {
+    let rows = sqlx::query_scalar::<_, String>(
+        "SELECT ports_json FROM servers WHERE node_id = ? AND id != ?",
+    )
+    .bind(node_id)
+    .bind(server_id)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not check node port allocations",
+        )
+    })?;
+    for ports_json in rows {
+        let existing_ports =
+            serde_json::from_str::<Vec<CreatePortMapping>>(&ports_json).map_err(|_| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "invalid saved port allocations",
+                )
+            })?;
+        if ports.iter().any(|requested| {
+            existing_ports
+                .iter()
+                .any(|existing| port_bindings_conflict(requested, existing))
+        }) {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "one or more host ports are already allocated on this node",
+            ));
+        }
+    }
+    for port in ports {
+        sqlx::query("INSERT INTO network_allocations (id, node_id, server_id, bind_address, host_port, protocol) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(Uuid::new_v4().to_string())
+            .bind(node_id)
+            .bind(server_id)
+            .bind(port.bind_address.to_string())
+            .bind(i64::from(port.host_port))
+            .bind(protocol_name(port.protocol))
+            .execute(&mut **transaction)
+            .await
+            .map_err(|error| {
+                if error.as_database_error().is_some_and(|database| database.is_unique_violation()) {
+                    ApiError(StatusCode::CONFLICT, "one or more host ports are already allocated on this node")
+                } else {
+                    ApiError(StatusCode::INTERNAL_SERVER_ERROR, "could not reserve node port allocation")
+                }
+            })?;
     }
     Ok(())
 }
